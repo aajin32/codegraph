@@ -15,7 +15,7 @@ import {
   ExtractionError,
   UnresolvedReference,
 } from '../types';
-import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage } from './grammars';
+import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage, isGrammarLoaded } from './grammars';
 import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf } from './tree-sitter-helpers';
 import { FN_REF_SPECS, captureFnRefCandidates, goScopedFnRefScopes, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile, isMinifiedContent } from './generated-detection';
@@ -25,7 +25,7 @@ import { stripCppTemplateArgs, isCppConstructorDeclaration, cAliasTypeNames, cDe
 import { NestedIntervals, scanCppBraceScopes, type CppBraceScopes } from './languages/cpp-brace-scopes';
 import { appendCppMacroMethods } from './languages/cpp-macro-methods';
 import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
-import { rustMacroArgRefs } from './languages/rust-macro-calls';
+import { rustDeclaredExpressionMacros, rustMacroArgRefs } from './languages/rust-macro-calls';
 import { goAliasTypeNames, goEmbeddedTypeName, goInterfaceMethodTypeNames, goStructFieldTypeNames } from './languages/go';
 import {
   dartMisparsedCtor, dartMisparsedCtorIn, dartMisparsedGenericCall, dartReceiverOf, dartTypeArgumentsType,
@@ -41,6 +41,7 @@ import { PASCAL_SYSTEM_NAMES } from './languages/pascal-system';
 import { VueExtractor } from './vue-extractor';
 import { MyBatisExtractor } from './mybatis-extractor';
 import { CfmlExtractor } from './cfml-extractor';
+import { extractObjcpp } from './objcpp-extractor';
 import { tryKernelExtract, takeDeferredPreParse } from './kernel';
 import { indexParseBudgetMs, parseTimeoutMessage, parseWithinBudget } from './parse-budget';
 import { commonJsRequireRefs } from './commonjs-requires';
@@ -499,6 +500,42 @@ const TS_JS_CHAIN_RECEIVER_TYPES = new Set(['member_expression', 'subscript_expr
  */
 const OBJECT_MEMBER_FUNCTION_TYPES: ReadonlySet<string> = new Set(['arrow_function', 'function_expression', 'generator_function']);
 const STATIC_OBJECT_KEY_TYPES: ReadonlySet<string> = new Set(['property_identifier', 'string', 'number']);
+/**
+ * A named object literal's documented data members (#3408):
+ *
+ *     const SETTINGS = {
+ *       /** How long a session may sit idle. *\/
+ *       idleMinutes: 30,
+ *       flags: { /** Show the new billing page. *\/ billing: false },
+ *     };
+ *
+ * The owner's signature keeps the first 100 characters of its initializer, and
+ * that was the only text of the literal search could reach. A comment written
+ * above a member further down was in no node at all, so neither it nor the
+ * member it describes could be found.
+ *
+ * A data member with a comment of its own is a `field` node under its owner
+ * (`SETTINGS::idleMinutes`), with the comment as its docstring. A member that
+ * holds a nested literal gets one too when something under it does, so that a
+ * nested member keeps its whole path (`SETTINGS::flags::billing`).
+ *
+ * Only members with a comment. Giving every member of a long literal a node was
+ * measured: a project of a thousand files of plain settings grew to seventeen
+ * times its index and took three times as long to build, for names an agent
+ * finds with a text search. A comment is something a person wrote to be found.
+ *
+ * A key has to read as a name (`timeoutMs`, `'timeout_ms'`; not `'en-US'` or
+ * `42`), and an array's rows are not followed. Function members are the
+ * owner's `function` nodes already (#2300). The resolver is never shown these
+ * nodes (resolution/object-members.ts).
+ * Mirrored in the kernel (tsjs/extractors.rs extract_object_data_members).
+ */
+const OBJECT_LITERAL_WRAPPER_TYPES: ReadonlySet<string> = new Set(['as_expression', 'satisfies_expression', 'parenthesized_expression']);
+/** Nesting followed, as a bound on the recursion: no literal a person wrote is this deep. */
+const OBJECT_DATA_MEMBER_MAX_DEPTH = 32;
+const OBJECT_DATA_MEMBER_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+/** As much of a data member's value as its signature shows. */
+const OBJECT_DATA_MEMBER_VALUE_CHARS = 60;
 /**
  * Path roots that are the global object: `window.App = {…}` defines the global
  * `App`. (`self` is the global only in a worker; in page code it is far more
@@ -974,6 +1011,15 @@ export class TreeSitterExtractor {
   // A Go candidate also keeps the value container it came from: the flush
   // reads its scope from there when the function shadows the name (#2596).
   private fnRefCandidates: Array<FnRefCandidate & { fromNodeId: string; goNode?: SyntaxNode }> = [];
+  /** The Rust macros this file declares to take Rust code (rustDeclaredExpressionMacros); null until a macro is met. */
+  private rustDeclaredMacros: ReadonlySet<string> | null = null;
+  /**
+   * Function values read from Rust macro tokens (#3484). They join
+   * fnRefCandidates behind the syntax tree's own at the flush, which keeps
+   * one reference per function and name: a value plain code writes stays
+   * the one kept, where it was, whatever a macro before it names.
+   */
+  private rustMacroFnRefCandidates: Array<FnRefCandidate & { fromNodeId: string }> = [];
   // Memoized "is this a Vue store file" verdict (per-extractor = per-file).
   private vueStoreFile: boolean | null = null;
   // An object literal hung on a path (`window.App = {…}`, `ns.mod = {…}`) is
@@ -989,6 +1035,8 @@ export class TreeSitterExtractor {
   private exportedMemberFn: number | null = null;
   // Memoized ownsObjectLiterals verdict (per-extractor = per-file).
   private ownsObjects: boolean | null = null;
+  // Where a comment could begin in the source, in order: commentMarks().
+  private commentMarkOffsets: Int32Array | null = null;
   // Source already went through the extractor's preParse at the kernel route
   // point (this instance is the wasm fallback for a kernel-deferred file) —
   // don't blank it a second time.
@@ -1082,14 +1130,28 @@ export class TreeSitterExtractor {
       // this.source so downstream getNodeText reads the same bytes the parser
       // saw (identical outside the blanked directive lines). Skipped when the
       // kernel route point already applied it (sourceIsPreParsed).
-      if (this.extractor?.preParse && !this.sourceIsPreParsed) {
+      //
+      // An extractor that reads as written (`readAsWritten`) gives the
+      // grammar its preParse output and keeps this.source the file's own:
+      // its preParse writes stand-ins, which nothing read from the tree may
+      // be (#3498).
+      let parsed = this.source;
+      if (this.extractor?.readAsWritten) {
+        if (this.sourceIsPreParsed) {
+          if (this.sourceAsWritten !== null) this.source = this.sourceAsWritten;
+        } else if (this.extractor.preParse) {
+          parsed = this.extractor.preParse(this.source, this.filePath);
+        }
+        this.sourceAsWritten = null;
+      } else if (this.extractor?.preParse && !this.sourceIsPreParsed) {
         const preParsed = this.extractor.preParse(this.source, this.filePath);
         if (preParsed !== this.source) this.sourceAsWritten = this.source;
         this.source = preParsed;
+        parsed = preParsed;
       }
       // Within the file's budget: a parse that never ends (#3274) is cancelled.
-      const budgetMs = indexParseBudgetMs(this.source.length);
-      this.tree = parseWithinBudget(parser, this.source, budgetMs);
+      const budgetMs = indexParseBudgetMs(parsed.length);
+      this.tree = parseWithinBudget(parser, parsed, budgetMs);
       if (!this.tree) {
         throw new ParseTimeoutError(budgetMs);
       }
@@ -1260,6 +1322,10 @@ export class TreeSitterExtractor {
    * callback + same-file ops struct) — is.
    */
   private flushFnRefCandidates(): void {
+    if (this.rustMacroFnRefCandidates.length > 0) {
+      pushAll(this.fnRefCandidates, this.rustMacroFnRefCandidates);
+      this.rustMacroFnRefCandidates = [];
+    }
     if (this.fnRefCandidates.length === 0) return;
     const candidates = this.fnRefCandidates;
     this.fnRefCandidates = [];
@@ -3563,6 +3629,151 @@ export class TreeSitterExtractor {
     return { fn: value, name: this.objectKeyName(key) };
   }
 
+  /** The object literal `value` is, through `as const`, `satisfies T` and parentheses; else null. */
+  private objectLiteralOf(value: SyntaxNode | null): SyntaxNode | null {
+    let node = value;
+    while (node && OBJECT_LITERAL_WRAPPER_TYPES.has(node.type)) {
+      node = node.namedChildren.find((child) => child !== null && child.type !== 'comment') ?? null;
+    }
+    return node && (node.type === 'object' || node.type === 'object_expression') ? node : null;
+  }
+
+  /**
+   * Every offset in the source where a comment could begin: each `//` and
+   * `/*`, in order. Read once for the file, in one pass, the first time a
+   * literal asks.
+   *
+   * A stretch of source with none of these holds no comment, so a literal of
+   * plain values is told from one somebody documented by a search of this
+   * list, without visiting a member. More than the comments (`'a//b'` in a
+   * string is one), never fewer: a comment node begins with one of the two.
+   * The `//` of `https://` is left out, as no comment that documents a member
+   * follows a `:` directly (one there is inside the member, between its key
+   * and its value), and a table of URLs is the commonest literal with a `//`.
+   */
+  private commentMarks(): Int32Array {
+    if (this.commentMarkOffsets) return this.commentMarkOffsets;
+    const source = this.source;
+    const marks: number[] = [];
+    for (let at = source.indexOf('/'); at !== -1; at = source.indexOf('/', at + 1)) {
+      const next = source.charCodeAt(at + 1);
+      if (next === 42 /* * */) {
+        marks.push(at);
+        at++;
+      } else if (next === 47 /* / */) {
+        if (at === 0 || source.charCodeAt(at - 1) !== 58 /* : */) marks.push(at);
+        at++;
+      }
+    }
+    this.commentMarkOffsets = Int32Array.from(marks);
+    return this.commentMarkOffsets;
+  }
+
+  /** Whether a comment could begin in `[start, end)` of the source. */
+  private mayHoldComment(start: number, end: number): boolean {
+    const marks = this.commentMarks();
+    let low = 0;
+    let high = marks.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (marks[mid]! < start) low = mid + 1;
+      else high = mid;
+    }
+    return low < marks.length && marks[low]! < end;
+  }
+
+  /**
+   * Give the documented data members of the literal a module-scope owner is
+   * initialized with their `field` nodes (#3408; see
+   * OBJECT_DATA_MEMBER_MAX_DEPTH for which, and why only those). Nodes only:
+   * the calls and references written in a member's value are extracted where
+   * they always were.
+   *
+   * A literal no comment is written in is left at once, and that is nearly
+   * every literal: its members are never visited.
+   */
+  private extractObjectDataMembers(value: SyntaxNode | null, ownerId: string): void {
+    const literal = this.objectLiteralOf(value);
+    if (!literal || !this.ownsObjectLiterals()) return;
+    if (!this.mayHoldComment(literal.startIndex, literal.endIndex)) return;
+    const enclosing = this.nodeStack;
+    this.nodeStack = [...enclosing, ownerId];
+    this.walkObjectDataMembers(literal, 1, []);
+    this.nodeStack = enclosing;
+  }
+
+  /**
+   * `holders` are the members between the owner and `obj` that have no node
+   * yet, outermost first: each holds the literal the next is written in. The
+   * first documented member found under them gives them their nodes, in that
+   * order, and puts them on the stack; a branch with nothing documented in it
+   * leaves no node behind.
+   */
+  private walkObjectDataMembers(
+    obj: SyntaxNode,
+    depth: number,
+    holders: Array<{ member: SyntaxNode; name: string; made: boolean }>,
+  ): void {
+    // Whether the named child before this one is a comment: what
+    // `previousNamedSibling` would say, kept from the pass itself.
+    let underComment = false;
+    for (const member of obj.namedChildren) {
+      if (!member) continue;
+      const commented = underComment;
+      underComment = member.type === 'comment';
+      if (member.type !== 'pair') continue;
+      // Neither a comment above it nor room for one inside it: a plain value,
+      // or a literal of them. Nothing here can have a node.
+      if (!commented && !this.mayHoldComment(member.startIndex, member.endIndex)) continue;
+      if (this.ownedMemberFunction(member)) continue;
+      const key = getChildByField(member, 'key');
+      if (!key || (key.type !== 'property_identifier' && key.type !== 'string')) continue;
+      const name = this.objectKeyName(key);
+      if (!OBJECT_DATA_MEMBER_NAME.test(name)) continue;
+      const value = getChildByField(member, 'value');
+      const nested = depth < OBJECT_DATA_MEMBER_MAX_DEPTH ? this.objectLiteralOf(value) : null;
+      // The comment above the member. One written after the member before it,
+      // on that member's line (`retries: 3, // per request`), is not this one's.
+      const docstring = commented ? getPrecedingDocstring(member, this.source, [], true) : undefined;
+      let node: Node | null = null;
+      if (docstring) {
+        for (const holder of holders) {
+          if (holder.made) continue;
+          const made = this.createNode('field', holder.name, holder.member, {}, false);
+          if (made) this.nodeStack.push(made.id);
+          holder.made = made !== null;
+        }
+        // The start of the value, cut from the source where it stands: a member
+        // can hold a megabyte of rows, and only what is shown is copied. A cut
+        // never splits a surrogate pair (the kernel's slice_utf16).
+        const length = nested || !value ? 0 : value.endIndex - value.startIndex;
+        let shown = Math.min(length, OBJECT_DATA_MEMBER_VALUE_CHARS);
+        if (shown < length && shown > 0) {
+          const last = this.source.charCodeAt(value!.startIndex + shown - 1);
+          if (last >= 0xd800 && last <= 0xdbff) shown--;
+        }
+        node = this.createNode('field', name, member, {
+          docstring,
+          signature: length > 0
+            ? `= ${this.source.substring(value!.startIndex, value!.startIndex + shown)}${length > shown ? '...' : ''}`
+            : undefined,
+        }, false);
+      }
+      if (!nested || !this.mayHoldComment(nested.startIndex, nested.endIndex)) continue;
+      if (node) {
+        this.nodeStack.push(node.id);
+        this.walkObjectDataMembers(nested, depth + 1, []);
+        this.nodeStack.pop();
+      } else {
+        const holder = { member, name, made: false };
+        holders.push(holder);
+        this.walkObjectDataMembers(nested, depth + 1, holders);
+        holders.pop();
+        if (holder.made) this.nodeStack.pop();
+      }
+    }
+  }
+
   /** `value` when it is an object literal that owns at least one function member, else null. */
   private ownedObjectValue(value: SyntaxNode | null): SyntaxNode | null {
     if (!value || (value.type !== 'object' && value.type !== 'object_expression') || !this.ownsObjectLiterals()) return null;
@@ -4239,6 +4450,8 @@ export class TreeSitterExtractor {
             // Extract type annotation references (e.g., const x: ITextModel = ...)
             if (varNode) {
               this.extractVariableTypeAnnotation(child, varNode.id);
+              // The literal's documented data members, as nodes of their own (#3408).
+              this.extractObjectDataMembers(valueNode ?? null, varNode.id);
             }
 
             // A named object literal owns its function members, exported or
@@ -7601,13 +7814,33 @@ export class TreeSitterExtractor {
    * `format!("{}", label())`, `assert_eq!(count(), 3)`, `vec![x; size()]`,
    * `write!(f, "{}", self.code.as_str())`, `matches!(c, Code::A | Code::B)`
    * (#3251) — read from its token tree as the call extractor names them
-   * (rustMacroArgRefs). Mirrored by the kernel's extract_rust_macro_refs.
+   * (rustMacroArgRefs), and the functions those arguments pass as values
+   * (#3484), which join the file's other candidates, behind them, for the
+   * gate at its end (flushFnRefCandidates). A macro the file declares to
+   * take Rust code is read like the listed ones. Mirrored by the kernel's
+   * extract_rust_macro_refs.
    */
   private extractRustMacroCalls(node: SyntaxNode): void {
     if (this.language !== 'rust') return;
     const fromId = this.nodeStack[this.nodeStack.length - 1];
     if (!fromId) return;
-    for (const r of rustMacroArgRefs(node, this.source)) {
+    if (this.rustDeclaredMacros === null) {
+      this.rustDeclaredMacros = this.tree && this.source.includes('macro_rules!')
+        ? rustDeclaredExpressionMacros(this.tree.rootNode, this.source)
+        : new Set();
+    }
+    for (const r of rustMacroArgRefs(node, this.source, this.rustDeclaredMacros)) {
+      if (r.kind === 'function_ref') {
+        this.rustMacroFnRefCandidates.push({
+          name: r.name,
+          line: r.at.startPosition.row + 1,
+          column: r.at.startPosition.column,
+          mode: r.mode ?? 'args',
+          explicitRef: r.name.includes('::'),
+          fromNodeId: fromId,
+        });
+        continue;
+      }
       this.unresolvedReferences.push({
         fromNodeId: fromId,
         referenceName: r.name,
@@ -10550,6 +10783,27 @@ class ParseTimeoutError extends Error {
 }
 
 /**
+ * Extract a source with one language's grammar: by the native kernel where it
+ * takes the language (docs/design/rust-kernel-migration-plan.md), gated per
+ * language and null when not routed or available or on a kernel error, and
+ * by the wasm TreeSitterExtractor otherwise, the fallback either way.
+ */
+function extractWithGrammar(filePath: string, source: string, language: Language): ExtractionResult {
+  const kernelResult = tryKernelExtract(filePath, source, language);
+  if (kernelResult) return kernelResult;
+  // A kernel-deferred file already paid the (offset-preserving) preParse
+  // at the route point — reuse those bytes instead of blanking again.
+  const deferredPre = takeDeferredPreParse(filePath, source, language);
+  const extractor = new TreeSitterExtractor(
+    filePath,
+    deferredPre ?? source,
+    language,
+    deferredPre != null ? { sourceIsPreParsed: true, sourceAsWritten: source } : undefined
+  );
+  return extractor.extract();
+}
+
+/**
  * Extract nodes and edges from source code.
  *
  * If `frameworkNames` is provided, framework-specific extractors matching
@@ -10616,24 +10870,14 @@ export function extractFromSource(
     const extractor = new DfmExtractor(filePath, source);
     result = extractor.extract();
   } else {
-    // Native-kernel route (docs/design/rust-kernel-migration-plan.md): gated
-    // per language, null when not routed/available or on a kernel error —
-    // the wasm TreeSitterExtractor below stays the fallback either way.
-    const kernelResult = tryKernelExtract(filePath, source, detectedLanguage);
-    if (kernelResult) {
-      result = kernelResult;
-    } else {
-      // A kernel-deferred file already paid the (offset-preserving) preParse
-      // at the route point — reuse those bytes instead of blanking again.
-      const deferredPre = takeDeferredPreParse(filePath, source, detectedLanguage);
-      const extractor = new TreeSitterExtractor(
-        filePath,
-        deferredPre ?? source,
-        detectedLanguage,
-        deferredPre != null ? { sourceIsPreParsed: true, sourceAsWritten: source } : undefined
-      );
-      result = extractor.extract();
-    }
+    // An Objective-C++ file's C++ is read with the C++ grammar and the rest
+    // with the Objective-C one (objcpp-extractor.ts); null when it has no C++
+    // in it, and it is read as Objective-C alone, like a `.m` file.
+    const objcpp =
+      detectedLanguage === 'objc' && fileExtension === '.mm' && isGrammarLoaded('cpp')
+        ? extractObjcpp(filePath, source, (text, language) => extractWithGrammar(filePath, text, language))
+        : null;
+    result = objcpp ?? extractWithGrammar(filePath, source, detectedLanguage);
     // C++ methods the file's own macros define, read from the original source
     // after either extractor so both mint them (cpp-macro-methods.ts).
     if (detectedLanguage === 'cpp') {
