@@ -1,0 +1,1608 @@
+# Resolution in the native kernel
+
+The native kernel (`codegraph-kernel/`) extracts every supported language and template format with
+the TypeScript reference's result. The next layer is **resolution** (`src/resolution/`): turning
+the names a file mentions into edges. It moves into the kernel the way extraction did, piece by
+piece: each TypeScript function stays as the **reference** (the definition of correct, quirks
+included) and the **fallback**, and its port in `codegraph-kernel/src/resolve/` answers for it
+only where it gives the reference's answer.
+
+This page is the base every later package stands on: the seam (how a Rust function reads the
+graph), the route (how a call reaches the port), check mode (how a port is proven), and the recipe
+for adding a function. Three small functions prove the seam end to end: `js-super-calls.ts`
+(`matchJsSuperCall`, `isJsSuperCallSite`), `cpp-constructor.ts` (`isCppConstructorRef`,
+`matchCppConstructor`) and `shopify-themes.ts` (`matchShopifyThemeFile`).
+
+## The seam: the context
+
+Every resolution strategy reads the graph through one interface, `ResolutionContext`
+(`src/resolution/types.ts`, 42 members), answered by the resolver's `createContext()` from its
+caches, the database and the disk. A Rust function takes what its reference takes: the reference
+(`UnresolvedRef`) and a context, `trait Context` (`codegraph-kernel/src/resolve/context.rs`): the
+same 42 members, in snake case, in the order of `MEMBERS` (mirrored by `RESOLVE_MEMBERS` in
+`src/extraction/kernel/layout.ts`; the loader routes nothing to a binary whose table differs).
+A member the reference marks optional returns `Option` (`None`: the context has no such member,
+which the reference tests with `context.m?.(…)` and a port must test the same way); one that can
+answer `null` returns an inner `Option`.
+
+Two backends answer the trait:
+
+- **`JsContext`** (`js_context.rs`): every member is a call back into JavaScript, through one host
+  function the route hands each run (`host(code, a, b, c)` in `src/resolution/kernel-route.ts`),
+  which asks the very context object the reference would have read (the view `resolveOne` chose)
+  and encodes its answer. A Rust function therefore sees exactly what the reference sees: the same
+  caches, the same row order, the same view. Parity of a port is parity of a pure function.
+- **`DataContext`** (`data_context.rs`): answers from data, for tests (the shared cases, below, and
+  `debugResolveRunOnData`).
+
+A native backend over the database comes later, behind the same trait; no ported function changes.
+
+### What crosses, and how
+
+- **Nodes** cross as packed lists (`resolve/node.rs`, `writeNodes` in kernel-route.ts): a 16-byte
+  header (version, count, the array's handle, the arena's offset), a 128-byte row per node (the
+  extraction node row of `buffers.rs`, then `filePath`, `language`, `updatedAt` and a flag byte),
+  then a UTF-8 arena. The route encodes an array once (a WeakMap by the array's identity: the
+  resolver's caches return the same array while it is cached). `[]` and absent, `null` and
+  `undefined` (`visibility`, which `rowToNode` passes through as `null`) stay apart.
+- **Text** (`readFile`, `scanFile`, `getFileLines`) crosses as UTF-16 code units (napi's
+  `Utf16String`): offsets and columns in the reference count code units, and a lone surrogate in a
+  file must reach the port as it is. Lines cross as one string, `"<count>:"` and the lines joined
+  by `\n`; a count that disagrees (a line holding a line feed, which `split(/\r?\n/)` cannot make)
+  is a deferral.
+- **Names, paths, ids** are Rust strings. A string the kernel cannot hold exactly (a lone
+  surrogate, `isWellFormed()` false), a number that is not a row's integer, a kind outside
+  `NODE_KINDS`, or a `null` where the reference has a string marks the node *unreadable*; the
+  reference handed over is checked the same way. Reading such a value **defers** the call: the
+  route answers it with the reference.
+- **Lists of strings** cross as `"<count>:"` and the items joined by NUL; **other values** (import
+  mappings, re-exports, the module configuration, `resolveImport`'s answer) as JSON text, `Map`s
+  as `{"$map": [[key, value], …]}`, read by `resolve/json.rs` (objects keep their keys in order).
+- **The reference** is handed over once per reference object (`resolveBegin`), not per function:
+  the route remembers, per session, the object and its fields, and hands it over again only when
+  either changed.
+- **An answer** crosses back as a small record (`resolve/outcome.rs`, `decodeOutcome`): a tag
+  (`undefined` = not mine, `null` = stop, `false`, `true`, a ResolvedRef, *defer*), then for a
+  ResolvedRef its target, confidence, `resolvedBy`, the optional edge kind and `byName`, the
+  metadata as ordered (key, JSON value) pairs (`undefined` values kept: the key order is what an
+  edge's JSON stores), `alsoTargets`, then the writes the function made to the reference object.
+  `original` never crosses: the route puts the caller's own object there (identity matters:
+  `persistDeferredReferences` matches resolved references by it, `parkable` by `lastResolved.ref`).
+
+## What the kernel keeps
+
+The kernel keeps an answer of `JsContext` under (session, view, member, arguments), for as long as
+the resolver's own caches could have given the same answer, never longer, and never more than a
+byte budget:
+
+- **A session is one resolver.** A native module is loaded once per process: the main thread, every
+  resolver worker thread (each with its own `ReferenceResolver`, caches and database connection) and
+  the fresh resolver `refreshSynthesis` makes beside the first one all reach the same Rust code.
+  The kernel's state lives in a thread-local map by session id (`js_context.rs`, `with_session`);
+  the route makes one session per `ReferenceResolver` (`createKernelSession`, in its constructor)
+  and says which context objects read for it (`bindKernelContext`: the resolver's context, the
+  mockless view and every class-expression-free view).
+- **Ids are the kernel's.** The kernel's state belongs to the thread and outlives any one instance
+  of the route's module (a test runner's module registry per file in a reused worker, a
+  require-cache reset, a second copy of the package): so session ids, view ids and node-list handles
+  all come from the kernel (`resolveNewId`, one counter for the process), never from the route.
+  Every run names the serial of the hand-over it is for (`resolveBegin` returns it); a session that
+  holds another hand-over, or none, defers. Each instance of the route has its own session for
+  contexts no resolver made (a test's object, `diskContext`), which keeps nothing: those are
+  answered by callbacks alone, and never on a reference another instance handed over.
+- **A session ends** when its resolver says so (`ReferenceResolver.endKernelSession`: the fresh
+  resolver of `refreshSynthesis` in its `finally`, a resolver worker on close or reopen, a
+  `CodeGraph` on close or when it replaces its resolver); a resolver that never says so is ended
+  when the garbage collector collects it (a `FinalizationRegistry`), and a thread holding more than
+  64 sessions drops the least recently used (its next run starts empty). An ended resolver's
+  contexts are still answered, by callbacks alone.
+- **An epoch** is moved by the resolver wherever its caches could start answering differently:
+  `clearCaches()` (every cache), `warmCaches()` and `warmCachesYielding()` (`fileExists` and
+  `isAbsentName` answer from the warmed sets afterwards), `adoptProjectScans()` (the existence
+  memo is filled from another thread's probes) and `getModuleConfigSnapshot()` when it drops the
+  Cargo crates and include directories. The route tells the kernel at once
+  (`resolveSessionEpoch`) for a session that has run there, and the kernel frees every answer of the
+  session then, not at the session's next run (which after an index's last pass never comes).
+- **A generation** is moved by `advanceSupertypeGeneration()` (every batch entry point): the three
+  supertype members read the `implements` / `extends` edges resolution stores between batches, and
+  their answers are freed when it moves. Nothing else the context answers reads stored edges.
+- **A view** is a context object (`viewOf`): the mockless view and the class-expression-free views
+  answer some members differently, so one view's answer is never used for another's. The members
+  that answer a file's text (`readFile`, `getFileLines`, `fileContains`) are kept under a *text view*
+  instead (`textViewOf`): one id per set of the three functions that answer them. A view the resolver
+  makes spreads its base and shares its functions, so a file's text is kept once, whatever the view;
+  a context with functions of its own (`diskContext`) has a text view of its own. The ids hang off the
+  function objects through nested WeakMaps, so they go with the resolver's context (a server makes
+  a resolver per synthesis refresh).
+- **The budget.** What a thread keeps, all its sessions together, is held to `ANSWER_BUDGET` =
+  32 MiB, counted by each answer's bytes (text as two bytes a code unit, nodes by their strings, a
+  few words for each list item and key): the order of what a resolver keeps itself of file text
+  (`fileCache` and `fileLinesCache`, 1,000 files each by default). An answer larger than the budget
+  is not kept; one that would take the thread past it drops every kept answer of the thread first
+  (they are asked again when needed). Measured: 3,000 files of 100 KB of lines read once each
+  through one resolver kept 3,000 answers and grew the process 740 MB before the budget; with it,
+  140 answers and 44 MB.
+
+Each member's rule (`Member::keep`, `context.rs`):
+
+| Member | Kept | Why |
+|---|---|---|
+| `getNodesInFile`, `fileHasExportedNode`, `getExportedNodesInFile`, `getNodesInFileNamed`, `getNodesByName`, `getNodesByQualifiedName`, `getNodesByKind`, `getNodesByLowerName`, `getMethodMatches` | epoch | node rows do not change within a resolution window (`runPostExtract` writes nodes, then clears) |
+| `isAbsentName` | epoch | the warmed name set; `warmCaches` moves the epoch |
+| `fileExists`, `isIndexedFile` | epoch | the known-files set and the existence memo; `warmCaches` / `adoptProjectScans` move the epoch |
+| `readFile`, `fileContains`, `getFileLines` | epoch | the content caches (file text read once per window) |
+| `getProjectRoot` | epoch | constant |
+| `getImportMappings`, `getReExports` | epoch | cached per file (by file only in the reference: the first caller's language decides; the kernel keys by both arguments, so it asks the resolver for a new language and gets the resolver's answer) |
+| `getProjectAliases`, `getNearestAliases`, `getPhpWebRoot`, `getGoPackageDir`, `getWorkspacePackages`, `getCppIncludeDirs`, `getCargoCrates` | epoch | module configuration, dropped by `resetModuleConfig` / `initialize` / `refreshWorkspacePackages` (each clears the caches) and `getModuleConfigSnapshot` (moves the epoch) |
+| `getSupertypes`, `getSupertypeNodes`, `getSuperclassNodes` | generation | they read stored `implements` / `extends` edges |
+| `getNodeById` | epoch, a node found only | `rememberNode` can add a node the index lacks, so an absence can end within an epoch |
+| `rememberNode`, `noteModuleConfigFile` | never | effects: every call reaches the resolver |
+| `iterateNodesByKind` | never | a stream (chunks of 256 nodes per callback) |
+| `scanFile`, `getAllFiles`, `listDirectories`, `getNodeNamesOfKinds`, `getNodeNamesOfLanguageKinds`, `getCppIncludeNodes` | never | the reference asks the database or the disk on every call |
+| `resolveImport`, `isOutOfRepoImport`, `resolveModuleFile`, `isDeclaredPackage` | never | they read through the import resolver's own memos and the package probes |
+
+What the native backend will have to reproduce, because the first backend inherits it from the
+reference's own answers: rows with no `ORDER BY` (`getNodesByLowerName` in rowid order, the C/C++
+include nodes), the file-only keys of the import-mapping and re-export caches, `lower()` folding
+ASCII only in SQLite where JavaScript folds all of Unicode, and `withoutObjectDataMembers` hiding the
+TS/JS `field` nodes of object literals from every list.
+
+## Identity the reference relies on
+
+- `ResolvedRef.original` is always the caller's own object (above).
+- **Memos keyed by a cached array's identity** (`WeakMap<Node[], …>` in `nodes-around.ts`,
+  `import-lookup.ts`, `synth-utils.ts`, the "source-array guard" memos of frameworks): a port keys
+  the same memo by the list's **handle**, the route's id of the array it encoded (bytes 8..12 of a
+  node list; every `Node` the kernel holds carries `origin.handle` and `origin.index`). The route
+  hands out one handle per array for the array's life, so a handle is the array's identity.
+- **A node handed back** (`rememberNode`) is found by its handle and index on the route's side
+  (a `WeakRef` per encoded array): the reference gets the very object it handed out. A handle whose
+  array was collected is a deferral, never a copy.
+- **Marks on a reference** (`WeakMap<UnresolvedRef, …>`: `RUST_CHAINED_CALLS`, `PY_CHAIN_GUESSING`,
+  …): the session's current-reference record (`Session.current`) does not hold them: the route hands
+  the same object over again after a write to it, and a routed call inside a member replaces the
+  record. A mark read only within the one function call that sets it lives in that run (a Rust
+  local). A mark one call sets and a later call reads must be keyed by the reference object on the
+  route's side (a `WeakMap` there, read through a host member) until the per-reference pipeline is
+  ported, when the pipeline's own record of the reference holds it.
+- **What the reference may change in place.** The encode-once cache and the answers the kernel keeps
+  rest on the reference never writing to a list its context handed out, nor to a node or a mapping
+  after handing it out. Checked over 30 real projects in 27 languages, the reference alone with every
+  list a context member returns behind a recording proxy and every node and mapping compared at the
+  end: no write.
+
+## The route
+
+`src/resolution/kernel-route.ts`. A ported function is wrapped where it is defined:
+
+```ts
+export function matchJsSuperCallReference(ref, context) { … }      // the reference, unchanged
+export const matchJsSuperCall = routed('matchJsSuperCall', writtenOnSuperGate, matchJsSuperCallReference, undefined);
+```
+
+`routedOnReference` wraps a function of the reference alone (`isCppConstructorRef(ref)`); the
+kernel runs it on an empty context. A call:
+
+1. **Off** (`CODEGRAPH_KERNEL_RESOLVE=0`, the kill switch `CODEGRAPH_KERNEL=0`, no binary, a
+   binary that does not list the name in `contractInfo().resolve`, or one whose
+   `resolveMembers` differ): the reference.
+2. **The gate** false: `notMine` (`undefined`, `null` or `false`, the reference's own first
+   refusal) without a crossing. The gate is the cheap test of the function's first refusals (its
+   language, its kind, the shape of its name), and must be exactly those: check mode proves it.
+3. **On** (unset): `resolveBegin` (once per reference object), then `resolveRun(session, view,
+   epoch, generation, presence, id, host)`. A *defer* (a value the kernel cannot hold, a callback
+   that threw, a session the kernel no longer holds) is answered by the reference, which meets the
+   same failure itself if it is one; a kernel failure (a panic, under `extract_file`'s guards:
+   `panic_guard::catch` and `stack::run_guarded`) too, with one warning per function.
+4. **Check** (`CODEGRAPH_KERNEL_RESOLVE=check`): both engines, below.
+
+`contractInfo()` lists `resolve` (the functions, in the order `resolveRun` numbers them),
+`resolveMembers` and `resolveHelpers`. A binary built before resolution lists none of them and every
+call is the reference's; a route that knows no name the binary lists never asks for it; a binary
+whose members are numbered otherwise is not routed to.
+
+Counts per function and thread (`kernelRouteCounts()`): calls, the reference's (route off), kept
+back by the gate, answered by the kernel, deferred, failed, differences, gate violations, and of
+the answers past the gate how many were a result, `null`, `true`. With
+`CODEGRAPH_KERNEL_RESOLVE_STATS=<file>` each thread appends its counts as a JSON line (the main
+thread as the process exits, a resolver worker as it closes).
+
+### Check mode
+
+Every call runs both engines and compares their answers field by field: the outcome (`undefined`,
+`null`, a boolean, or a ResolvedRef), `original` the very reference given on both sides, the
+target, the confidence (`Object.is`), `resolvedBy`, the edge kind, `byName`, the metadata with its
+key order, `alsoTargets`; and the reference object after each side. The first difference throws
+`KernelResolveDifference` with the function's name and the reference; the reference's answer is
+the one returned. A reference the gate kept back is run through the reference function, which must
+answer `notMine` (else a gate violation, which throws too).
+
+**Effects.** Each engine sees the reference as it was before the call: what the reference function
+writes to the reference object is put back before the kernel runs, and compared with the writes
+the kernel's record declares, then the reference's writes stand. An effect outside the reference
+object and the result (a deferral queue, `rememberNode`, a memo of the resolver) must not happen
+twice: a port does not perform it, it returns it as data in its record, and the route performs it
+for the kernel's answer when the route is on, and in check mode only compares it with what the
+reference did (the reference's effect is the one that happens). None of the three functions here
+has such an effect; the record's write list is the channel a later one extends.
+
+### Functions not ported yet
+
+A ported function may call a TypeScript function whose package has not landed. It calls it through
+the context, as a **host helper** (`HELPERS` in `context.rs`, `registerHostHelper` in
+kernel-route.ts, numbered from 64 in the callbacks): the TypeScript function runs for the current
+reference and through the same context view, and its answer crosses as JSON. `matchCppConstructor`
+calls `resolveCppAliasedType` (cpp-type-aliases.ts, 956 lines) so; when that module is ported, the
+port calls the Rust function and the helper goes. strip-comments.ts, jsx-code.ts and
+cpp-raw-strings.ts are ported whole: see "The text leaves" below.
+
+## The text leaves (strip-comments, jsx-code, cpp-raw-strings)
+
+Almost every resolution function reads source text through three small modules: it strips
+comments (and strings) before it runs a pattern, reads a JSX file as code, or asks which lines of a
+C++ file a raw string or a block comment covers. They are ported whole, statement for statement,
+so a later port calls Rust for them and never a host helper. Nothing is routed by them: they are
+leaves a ported function calls.
+
+| Reference | Port | What a port calls |
+|---|---|---|
+| `stripCommentsForRegex(content, lang)` | `resolve/strip.rs` | `strip::strip_comments_for_regex(&units, lang)` (a `Vec<u16>` of the same length); each stripper alone: `strip_python`, `strip_ruby`, `strip_rust`, `strip_erlang`, `strip_php`, `strip_go`, `strip_c_style(&units, single_quotes)`; `strip_comments_javascript` |
+| `blankStringContents(text, regexLiterals?)` | `resolve/strip.rs` | `strip::blank_string_contents(&units, Some(&mut offsets))` or `None` |
+| `templateLiteralTextAt(src)` | `resolve/strip.rs` | `strip::template_literal_text_at(&units)`: `None` (the reference's `null`) or a `TemplateText` whose `.at(offset as f64)` is the closure's answer |
+| `REGEX_START_BEFORE.test(w)`, `REGEX_AFTER_KEYWORD.test(w)` | `resolve/strip.rs` | `strip::regex_start_before(w)`, `strip::regex_after_keyword(w)` |
+| `jsxCode(src)` | `resolve/jsx_code.rs` | `jsx_code::jsx_code(&units)`: `Option<Vec<u16>>` |
+| `cppNonCodeLines(file, context)` | `resolve/cpp_raw_strings.rs` | `cpp_raw_strings::cpp_non_code_lines(file, ctx)`: an `Rc<NonCodeLines>`, `.get(line)` as the map's `get` |
+| `cppLiteralsBlanked(text, line, rawLines)` | `resolve/cpp_raw_strings.rs` | `cpp_raw_strings::cpp_literals_blanked(&line_units, line, &raw)` |
+| `clearCppRawStringMemos(context)` | the epoch | nothing: see below |
+
+Every offset, column and length is a UTF-16 code unit; a text may hold a lone surrogate, `\r`
+without `\n`, U+2028, U+2029 or a NUL, and each port reads it as the reference does. The base's
+`matchJsSuperCall` port now calls these (`strip_comments_javascript`, which is
+`strip_c_style(&units, true)`, and `blank_string_contents(…, None)`); `commonjs::strip_c_style`, the
+CommonJS pass's copy of the same stripper, is left where it is, and a Rust test holds the two equal.
+
+**The memo of `cppNonCodeLines`.** The reference keeps its answer per context object and file
+(`RAW_STRING_LINES`, a `WeakMap`), dropped by `clearCppRawStringMemos` in the resolver's
+`clearCaches`. The port keeps it through `Context::file_memo` / `keep_file_memo`, a context's way to
+keep a value a port derives from one file's text (not a member: no host call). `JsContext` keeps it
+beside `readFile`'s own answer: under the session's text view, with `readFile`'s rule (the epoch),
+counted in the thread's byte budget, and freed when the epoch moves, which `clearCaches` does. So
+nothing in the kernel clears it by name, and there is no process-wide cache. A context that keeps
+nothing (a context no resolver made, which the route answers by callbacks alone) reads the file
+again on each call; the reference's `WeakMap` would keep it for that context object, which differs
+only if such a context's `readFile` answers differently over time. `DataContext` keeps it per
+object, as one context object does.
+
+**Patterns.** All seven are written by hand beside their JavaScript source, because each runs once
+per character, per `/` or per quote, where a general pattern engine would cost more than the test: `REGEX_START_BEFORE`, `REGEX_AFTER_KEYWORD`,
+`/[\w$]/` (strip.rs); `/(?:u8|[uUL])?R$/`, `/^[^\s()\\]*$/` (cpp_raw_strings.rs); `/[\r\n]/` and
+`/[^\r\n]/g` in `blankRanges` (jsx_code.rs). Each module's comment says how.
+
+**Quirks kept** (each module's comment has the full list): the strippers blank comments and
+Python's triple-quoted strings only, keep each `\n` and blank a `\r`; a string ends at `\n`, never at
+`\r`, U+2028 or U+2029, and an escape skips the unit after it, a `\n` too; C-style mode without
+single quotes (Java, C#, Swift, C, C++) reads `'"'` as opening a string at its `"`, and a backtick
+opens a string over lines in every C-style language; Ruby's `=begin` counts after spaces and tabs only
+(a `\r` ends a line's start) and `=beginx` counts; Rust's block comments nest and a lifetime `'a`
+hides a comment opener up to the next `'` on its line; Erlang's `$` takes the next unit as data;
+`stripCommentsForRegex` returns a text of an unknown language as it is. `blankStringContents` reads a
+`/` as a regex literal from the 32 units before it (`^` is that window's start, so 32 units of white
+space open a regex), blanks an escaped `\n` with its backslash (the line count changes) and keeps a
+template's own `\n`s. `templateLiteralTextAt` looks back past spaces, tabs, `\n` and `\r` only, and
+reads `REGEX_AFTER_KEYWORD` on the 11 units up to the word unit before a `/`. `jsxCode`'s white space
+is eight units (U+2028, U+2029 and every other unit above 127 but U+00A0 and U+FEFF is an
+identifier's unit, a lone surrogate too), a string ends at `\n` or `\r` but an escape takes `\r\n`
+whole, a `}` closing an interpolation leaves "the last token ends an expression" as the code inside
+left it, the steps are counted (four a unit plus 65,536) over every reading together and at most 64
+elements are read again. `cppNonCodeLines` cuts lines at `\n` only and does not count a `\r` in a
+column, takes a raw string's delimiter only within 16 units with no white space, `)` or `\`, and keeps
+a line only for a range wider than 0; `cppLiteralsBlanked` blanks a raw range whole, past the line's
+end too, and counts an entry with no ranges as an entry.
+
+**Where the reference reads more than the text.** Each of these is kept equal in output and made
+linear in the port; the reference is not fixed here (the growth table below measures them):
+`BlankedText.blank` looks for the next `\n` past each blanked range (a text of one line with many
+comments reads to its end for each); a `/` that may open a regex literal and does not close is read
+to the end of its line from each such `/` (blankStringContents, templateLiteralTextAt and jsxCode's
+`regexEnd`; the port's `SlashScan` keeps its answers by offset and class once it has read past twice
+the text); `cppNonCodeLines`'s `seek` and `mark` look past the range for a `\n` and count `\r`s from
+the line's start for each mark, and look for the `(` after each `R"` to the end of the file (only 17
+units can give a delimiter); `cppLiteralsBlanked` tests each quote against every range of its line.
+
+**Steps** (`debugResolveStep`): each function by its reference's name (`stripCommentsForRegex` with
+the language as `arg`, `blankStringContents`, `blankStringContentsRegexLiterals`,
+`templateLiteralTextAt`, `regexStartBefore`, `regexAfterKeyword`, `jsxCode`, `cppNonCodeLines`,
+`cppLiteralsBlanked` with `arg` `[line, [...rawLines]]`) and each stripper alone (`stripPython`,
+`stripRuby`, `stripRust`, `stripErlang`, `stripPhp`, `stripGo`, `stripCStyle`,
+`stripCStyleSingleQuotes`). Three forms: the name with a text (the answer as JSON); `json:<name>` with
+a JSON list of inputs, each as `JSON.stringify` writes it (so a lone surrogate crosses), and a JSON
+list of answers; `time:<name>` with one input as JSON, answering the milliseconds the port took.
+Answers that are not text are JSON: the offsets of `regexLiterals` (`{"text":…,"regexLiterals":[…]}`),
+the map of `cppNonCodeLines` (`[...map]`), and `templateLiteralTextAt`'s answers at every offset from
+-1 to the length + 1 (a string of `1` and `0`, or `null`).
+
+**Proof** (`scripts/resolve-leaves-parity.mjs`, `scripts/resolve-leaves-lib.mjs`,
+`__tests__/kernel-resolve-leaves.test.ts`): each function's steps give the reference's answer, as JSON text, on:
+
+- **Real projects**: 38 shallow clones, three or more per family the strippers serve (Python,
+  Ruby, Rust, Erlang, PHP, Go, JavaScript, JSX, TSX, Java, C#, Swift, C, C++): 9,668 source files,
+  each as written, three damaged copies (cut, spliced, a quote or comment opener dropped or added)
+  and four scrambled ones (lines shuffled, tokens of the functions' vocabulary inserted), 67,676
+  copies, every function on every text (every stripper, whatever the file's language; the
+  predicates on the windows before each `/`; `cppLiteralsBlanked` on each line with its file's raw
+  ranges): 0 differences.
+- **Every text of a few tokens** over each function's own alphabet (its quotes, escapes, comment
+  openers and closers, `\n`, `\r`, a letter, and what its syntax turns on): up to 6 to 9 tokens,
+  as many as about three minutes of one core allows: 18 to 153 million texts a function (835 million
+  in all), `stripCommentsForRegex` 3.3 million in each of its 14 languages: 0 differences.
+- **Random texts**: a million a function, up to 60 tokens of the alphabet and of units a scanner
+  might mistake (U+2028, U+2029, NUL, lone surrogates, astral characters, `\r\n`, U+FEFF): 0
+  differences.
+- The test file: the references' own cases and every quirk above (with CRLF line ends too), the
+  windows' edges, jsxCode's two bounds (one case where the step budget decides), the enumeration at a
+  size that runs in seconds, random texts, this repository's sources, and a text of megabytes for
+  each function on the shapes where the reference reads more than the text, bounded in time and
+  checked against an answer built by hand and held to the reference on a small copy.
+
+**Growth** (`resolve-leaves-parity.mjs growth`: 13 functions on 16 shapes at 0.3, 1.2 and 3.9 MB,
+milliseconds, median of three interleaved runs, the port's time taken inside the kernel with its
+answer written as JSON; one Apple silicon machine under the heavy lock, with other jobs' single-core
+sweeps beside it). The port is linear on all 208: 3.9 MB costs 9 to 21 times 0.3 MB (13 for
+linear), the widest being `templateLiteralTextAt` on strings, whose step asks the answer at every
+offset (a binary search each). The reference is not linear on these shapes (a size is skipped when
+the last time grown with the square of the size would pass 20 seconds):
+
+| Function | Shape | Reference | Port |
+|---|---|---|---|
+| `stripCommentsForRegex`, C-style (both modes), PHP, Go, Rust | one line of `/* c */ x; ` | 96–114 / 1,467–1,707 / 15,651–18,230 | 1.3–1.4 / 4.8–5.9 / 16–23 |
+| C-style without single quotes | one line of `'/**/' ` | 151 / 2,352 / skipped | 1.4 / 5.9 / 19.9 |
+| `blankStringContents` | one line of `(/[ ` | 56,299 / skipped / skipped | 6.0 / 21.3 / 73.5 |
+| `blankStringContents` | one line of `x = /[ ` | 33,243 / skipped / skipped | 4.2 / 18.5 / 61.5 |
+| `templateLiteralTextAt` | `(/[ ` / `x = /[ ` | 44,839 / 23,308 at 0.3 MB, the rest skipped | 4.8–3.7 / 15.2–14.1 / 53.0–47.0 |
+| `jsxCode` | `(/[ ` / `x = /[ ` | 48,365 / 27,832 at 0.3 MB, the rest skipped | 5.8–4.4 / 23.4–17.6 / 78.1–58.2 |
+| `cppNonCodeLines` | one line of `/* c */ x; ` | 306 / 4,665 / skipped | 4.7 / 16.3 / 54.6 |
+| `cppNonCodeLines` | `R"` repeated | 281 / 4,200 / skipped | 1.3 / 5.0 / 16.2 |
+
+`cppLiteralsBlanked`'s test of each quote against every range of its line is not in the table (the
+growth shapes give a line few ranges with quotes); the test file's megabyte case has that shape.
+
+**Planted faults**, one at a time in a copy, each built into a binary of its own and run through
+the Rust tests, the test file, the enumeration (a small size), a hundred thousand random texts a
+function and thirteen of the projects:
+
+| Fault | Refused by |
+|---|---|
+| an escape skipped one unit short (the strippers' strings) | Rust tests, test file, enumeration, random, projects |
+| a `\n` blanked by `BlankedText` | Rust tests, test file, enumeration, random, projects |
+| PHP's backtick forgotten as a quote | test file, enumeration, random, projects |
+| a raw string's delimiter compared one unit short | Rust tests, test file, enumeration, random, projects |
+| `REGEX_START_BEFORE` read on 31 units, not 32 | test file (the windows' edges), projects |
+| a column counted in characters (a surrogate pair as one) | test file, random, projects |
+| the slash scan's kept answers keyed by offset alone | Rust tests; the test file once it had the case of a slash read in a class by long scans and later out of one |
+| `default` dropped from jsxCode's keywords | the test file, once it had each keyword right before a `<` and a `/` (before, nothing: `default:` resets the state at its colon) |
+| `REGEX_AFTER_KEYWORD` read on 10 units, not 11 | test file (the windows' edges) |
+
+The enumeration does not reach the windows' edges (32 and 11 units) nor astral characters in C++;
+the written cases and the real projects do.
+
+## Adding a function: the recipe
+
+1. **Read the reference** and everything it calls. List its quirks; never fix one: report it.
+2. **Rename and wrap** in its own module: `export function fooReference(…)` unchanged, and
+   `export const foo = routed('foo', gate, fooReference, notMine)` (or `routedOnReference`). The
+   gate is exactly the reference's first refusals; the reference calls other references, never the
+   routed names.
+3. **Port statement for statement** in `codegraph-kernel/src/resolve/<module>.rs`, reading the graph
+   only through `&dyn Context`. JavaScript's semantics: offsets and columns in UTF-16 code units
+   (`resolve/js.rs` for `slice`, `startsWith`, an array read with any number; `jstext.rs` for `\s`,
+   `\w`, `\b`, `trim`); a regular expression written out by hand beside its JavaScript source, or
+   through the shared regular-expression layer once it lands; an insertion-ordered map where the
+   reference iterates a `Map` or a `Set`; a stable sort where it sorts. An unported callee is a host
+   helper (above). A memo keyed by an array's identity keys by its handle; marks on a reference live
+   on `Session.current`.
+4. **Register** the name in `RESOLVE` (`resolve/mod.rs`, appended) and in `run`.
+5. **Prove it**: add cases to `scripts/kernel-resolve-cases.mjs` (written shapes from the
+   reference's own tests and its edges, and a small project shaped like them, recorded) and
+   regenerate `__tests__/fixtures/kernel-resolve/cases.json` (every expectation is the reference's
+   answer); the Rust unit test and `__tests__/kernel-resolve-parity.test.ts` then hold the port to
+   them three ways (the reference, the port on data, the port through the route in check mode).
+   Run `scripts/resolve-parity.mjs` over real projects that exercise the function (zero
+   differences, zero gate violations), `scripts/benchmarks/large-files/compare-graphs.mjs` against
+   the base with both parsers (`CODEGRAPH_KERNEL_LANGS=none` reads with the wasm extractor and keeps
+   the route on), the test files that name the module, and plant faults.
+6. **Document** the quirks in the module's comment and the counts in the pull request.
+
+## What was measured (the base, three functions)
+
+**Check mode over real projects** (`scripts/resolve-parity.mjs`, one thread; calls / kept back by the
+gate / answered by the kernel; no difference, no gate violation, no deferral, no failure on any):
+
+| Project | Files | isCppConstructorRef | matchCppConstructor | isJsSuperCallSite | matchJsSuperCall | matchShopifyThemeFile |
+|---|---|---|---|---|---|---|
+| Chart.js | 1,886 | 24,805 / 24,805 / 0 | – | 601 / 180 / 421 | 24,805 / 15,390 / 9,415 | 24,805 / 24,805 / 0 |
+| nest | 2,829 | 152,180 / 152,180 / 0 | – | 2,338 / 1,347 / 991 | 152,180 / 102,256 / 49,924 | 152,180 / 152,180 / 0 |
+| leveldb | 154 | 11,308 / 1,817 / 9,491 | 606 / 0 / 606 | 350 / 350 / 0 | 10,166 / 10,166 / 0 | 10,166 / 10,166 / 0 |
+| SFML | 831 | 73,409 / 46,409 / 27,000 | 1,028 / 0 / 1,028 | 1,321 / 1,321 / 0 | 51,031 / 51,031 / 0 | 51,031 / 51,031 / 0 |
+| Dawn (Shopify theme) | 404 | 2,968 / 2,968 / 0 | – | 86 / 0 / 86 | 2,777 / 1,821 / 956 | 2,968 / 2,777 / 191 |
+| Skeleton theme | 43 | 28 / 28 / 0 | – | – | 14 / 13 / 1 | 28 / 14 / 14 |
+
+With resolver workers allowed (nest, SFML, Chart.js; the counts of three threads added up), the same
+counts and no difference. Of the answers past the gate: `matchJsSuperCall` 76 results and 7 `null`,
+`matchCppConstructor` 426 results and 1,208 `null`, `matchShopifyThemeFile` 205 results.
+
+**Graphs**: identical to the base's (no route) on the six, with the kernel's extraction and with the
+wasm extractor (`CODEGRAPH_KERNEL_LANGS=none`, route on), and with the kill switch.
+
+**Planted faults**, one at a time in a copy: an answer kept past an epoch (refused by the Rust test
+of the sessions and the epoch test of the suite), one view's answer used for another (the view
+test), the metadata pairs written backwards (two Rust tests of the record and the record test of
+the suite), `null` written for `undefined` (the Rust round trip and 32 shared cases), and an
+off-by-one in `isJsSuperCallSite`'s line (the Rust shared cases, 57 tests of the suite, and check
+mode over Chart.js, whose index stopped at the first difference).
+
+**Speed** (Apple silicon, 8 cores, Node 22; medians of seven, route on against off, interleaved):
+
+| What | Off | On |
+|---|---|---|
+| A call kept back by the gate, outside a `resolveOne` (switches read per call) | 190 ns | 378 ns |
+| The same inside one `withRouteMode` (as `resolveOne` runs them: switches read once) | 6 ns | 15 ns |
+| A call that crosses, answers kept (`matchShopifyThemeFile`, a resolver's context) | 286 ns | 1,820 ns |
+| The same, nothing kept (a context no resolver made) | 292 ns | 2,719 ns |
+| `isCppConstructorRef`, C++ calls | 227 ns | 1,532 ns |
+| `matchJsSuperCall`, TypeScript calls, lines kept | 513 ns | 1,702 ns |
+| `resolveOne` over every reference of nest (151,067), one thread | 3,330 ms | 3,602 ms (+8.2%) |
+| `resolveOne` over every reference of SFML (73,355), one thread | 1,530 ms | 1,634 ms (+6.8%) |
+| Whole index of nest (`CodeGraph.init`; the first round, before the switches were read per reference) | 7,770 ms | 7,823 ms (+0.7%) |
+| Whole index of SFML (likewise) | 6,203 ms | 6,324 ms (+2.0%) |
+
+A call that crosses pays the hand-over and the run, 1.2 to 2.5 µs. That is the interim cost of one
+crossing per function, and it ends when the per-reference pipeline itself is ported (one crossing
+per reference, then per batch). Speed is reported, not a gate.
+
+**Memory** of a whole index of a synthetic JavaScript project (8,000 files of 40 KB, one `super`
+call each, the resolver workers as the defaults set them; two rounds each, interleaved): route on,
+peak 5,704 and 5,568 MB, resident after the index 1,033 and 918 MB; route off, peak 5,662 and
+6,216 MB, resident after 696 and 1,133 MB. Before the byte budget and the early frees, the route on
+peaked at 6,220 and 6,416 MB and held 1,933 and 1,902 MB after the index.
+
+## The lookup leaves
+
+Almost every resolution function asks a file the same few questions: which nodes are around this
+line, which have this name, which function encloses this line, which import binds this name, which
+line is this offset on. The reference answers them through five small modules whose point is that a
+question costs the same in a file of forty thousand nodes as in one of forty
+(`docs/design/large-file-performance.md`). They are ported, with the same answers in the same order:
+
+| Reference | Port | What |
+|---|---|---|
+| `nodes-around.ts` | `resolve/nodes_around.rs` | `nodesAroundLine(In)`, `nodesNamed(In)`, `nodesUnder`, `nodesNamedLower`; `BLOCK_LINES`, `FEW_NODES` |
+| `synth-utils.ts` | `resolve/synth_utils.rs` | `makeLineAt`, `lineAt`, `linesOf`, `releaseLineAtTexts`, `enclosingFn`, `enclosingValue`, `firstIndexOfEach`, `FN_KINDS` |
+| `import-lookup.ts` | `resolve/import_lookup.rs` | `importsBoundTo`, `importsFrom`, `importsReadBy`, `pythonMemberImports`; `FEW_IMPORTS` |
+| `object-members.ts` | `resolve/object_members.rs` | `isObjectDataMember` (the SQL fragment and the two filters stay on the context's side) |
+| `js-builtins.ts` | `resolve/js_builtins.rs` | the six tables, generated by `scripts/gen-js-builtins.mjs` (`--check` fails when the TypeScript module changed and the file did not) |
+
+Nothing is routed by this: no reference function changed, and the ports are what the functions
+ported next call.
+
+### Where each index lives, and when it goes
+
+The reference keeps each index in a `WeakMap` keyed by the very array the context handed out: built
+the first time a lookup is asked of the array, gone when the array goes. In the kernel a list the
+context hands out is a value the session keeps for its epoch (above), so each index lives inside
+that value:
+
+| Reference memo | In the kernel | Built | Goes |
+|---|---|---|---|
+| `BLOCKS`, `BY_NAME`, `UNDER`, `BY_LOWER_NAME` (by the node array) | `NodeList` (`Nodes` = `Rc<NodeList>`, `node.rs`): one `OnceCell` each | the first lookup of its kind on the list, at 64 nodes or more | with the list |
+| `ENCLOSING_FN`, `ENCLOSING_VALUE` (by the node array, then by line) | the same `NodeList` | one entry per line asked, at 64 nodes or more | with the list |
+| `IMPORTS_BY_LOCAL_NAME`, `IMPORTS_BY_SOURCE` (by the mapping array) | `ImportList` (`Mappings` = `Rc<ImportList>`, `getImportMappings`' answer) | the first lookup of its kind, at 16 imports or more | with the list |
+| `LINE_AT_TEXTS`, `LINES_OF_TEXTS` (the last four long texts, by the string) | `SourceText` (`Text` = `Rc<SourceText>`, `readFile`'s and `scanFile`'s answer): the newline index | the first line asked of a text of 2,048 units or more (`lineAt`, `linesOf`; `makeLineAt` at any length) | with the text |
+
+A list the context hands out goes when the session lets go of it (the epoch moves, the budget is
+passed, the session ends) and the run that holds it ends; a list or text a port made itself goes when
+the port drops it. Two lists never share an index, whatever their contents or handles. A list is
+never changed once made, so an index never goes stale (the reference would answer from a stale index
+if a caller pushed to an array it had already asked; none does, see "What the reference may change in
+place").
+
+The base's types changed for this: `Nodes` was `Rc<Vec<Rc<Node>>>`, `Text` was `Rc<Vec<u16>>`,
+`getImportMappings` answered `Rc<Vec<ImportMapping>>`. Each new type dereferences to the slice the
+old one did (`[Rc<Node>]`, `[u16]`, `[ImportMapping]`), so code that read a list reads it unchanged;
+`JsContext` and `DataContext` make them; the three ported functions of the base did not change and
+still pass their proof.
+
+**The budget.** An index's bytes count against `ANSWER_BUDGET` while it lives: each value adds what
+its index holds when it builds it (`js_context::index_grew`: tables by capacity, keys by their
+length, the line memo by its table's growth) and gives it back when dropped (`index_freed`). A kept
+answer is admitted only when the kept answers, the live indexes and it fit the budget; an index that
+takes the thread past it drops every kept answer, as an answer would (its own list too, if kept: the
+index then lives as long as the run holds the list, and the next run that asks builds it again, as
+an answer larger than the budget is asked again).
+
+A view of its own decodes a list of its own: a file's nodes asked under two views (the mockless view
+and the resolver's) are two lists with an index each, where the reference may have one array. Only
+the cost differs. A session that keeps nothing (a context no resolver made) decodes a new list for
+every run, and builds its index again in each run that asks; within one run a port asks the context
+once and holds the list.
+
+**Beside a port's per-file memo** (`Context::file_memo`, kept as `readFile`'s answer under the text
+view). A text is fetched once per text view, so a `SourceText` kept under one text view is one value
+whatever view asked for it, and its newline index is built and counted once (`INDEX_KEPT` counts per
+value built, never per answer that holds it). Two text views (a resolver's context and one with text
+functions of its own) fetch two texts, each with its own index, as each text is kept and counted
+apart. A memo's bytes are the size its port declares for its own value (`keep_file_memo`); an index
+built on a value inside a memo (a `SourceText` a port made and kept there) counts itself through
+`INDEX_KEPT`. So nothing is counted twice provided a port declares its value's bytes without the
+indexes of the lists or texts inside it, which it cannot know at the time it keeps them anyway.
+
+### What a port calls
+
+- **The nodes around a line**: `nodes_around_line_in(&nodes, line)` (or `nodes_around_line(ctx,
+  file, line)`), `line` the reference's number as an `f64`. The answer is a `Picked`: iterate it
+  (`iter()`, `positions()` for the places in the list), and filter it exactly as the reference
+  filters (`n.start_line as f64 <= line && n.end_line as f64 >= line`). `is_whole_list()` is the
+  reference's `=== nodes`.
+- **By name, by owner, by name in any case**: `nodes_named_in(&nodes, Some(name))` (`None` for a
+  name that is not a string), `nodes_under(ctx, file, qn)`, `nodes_named_lower(ctx, file, lower)`;
+  the `_in` forms take a list in hand. The caller still filters by name where the reference does.
+  `nodes_named_lower` answers an `Option`: `None` means not exact (below), and the port defers that
+  call to the reference.
+- **The function or value around a line**: `enclosing_fn(&nodes, line)` / `enclosing_value(&nodes,
+  line)` (`Option<Rc<Node>>`, the list's own node), or `enclosing_fn_at` / `enclosing_value_at` for its
+  place in the list.
+- **The line of an offset**: `line_at(&text, idx)` on a `SourceText` (a context's text is one; a text
+  a port made, `SourceText::new(units)` once, then every line asked of it); `make_line_at(&text,
+  base)` gives a resolver whose `at(idx)` is the reference's closure; `lines_of(&text)` the
+  `split('\n')`, each line a slice of the text. `release_line_at_texts()` does nothing and may be
+  called where the reference calls it. An `undefined` index is `f64::INFINITY`.
+- **Where names first occur**: `first_index_of_each(&units, names)` (names as UTF-16 slices; a
+  `JsMap` in the reference's order) or `first_index_of_each_str`.
+- **Imports**: `imports_bound_to`, `imports_from`, `imports_read_by`, `python_member_imports` on
+  `getImportMappings`' `Mappings`; the answer (`PickedImports`) iterates the mappings in their order.
+- **The rest**: `object_members::is_object_data_member(&node)`; `js_builtins::is_js_built_in(name)`
+  and its five siblings, the tables as arrays in the sets' order.
+
+### Quirks kept
+
+- `nodesAroundLineIn` and `nodesNamedIn` answer the very list below 64 nodes (a superset the caller
+  filters); `nodesUnder` and `nodesNamedLower` filter below it. `pythonMemberImports` answers the
+  very list below 16 imports.
+- A list with a node that ends before it starts has no block index: every line answers the whole
+  list. A start line that is not a number at or above zero does the same in the reference; the kernel
+  cannot hold such a node (the list is unreadable and the call defers).
+- A negative or NaN line answers the whole list; a fractional line is read in its block; a line past
+  the last block, Infinity included, answers nothing.
+- `nodesUnder` reads overlapping `::` (`a:::b` is under `a` and under `a:`).
+- `nodesNamedLower` folds the nodes' names with JavaScript's `toLowerCase` and never the name asked.
+- `enclosingFn` / `enclosingValue`: the node that starts last, the later in the list on a tie; the
+  memo keys a line as a `Map` does (every NaN one key, -0 and +0 one key).
+- `lineAt` is the idiom as written on a text under 2,048 units or at an index that is negative or NaN
+  (a fraction truncated); on a longer text at an index at or above zero it counts the newlines before
+  the index as a number. At a fraction just past a newline the two paths disagree (`3000.5` after a
+  newline at 3000: 2 on the long path, where `slice(0, 3000.5)` gives 1). Only `\n` ends a line.
+- `makeLineAt` answers `baseLine` plus the count for any base, NaN and fractions included.
+- `firstIndexOfEach` puts the empty name first in its map, whatever its place among the names.
+- `importsReadBy` reads every `.` of a name (`a..b` reads `a` and `a.`).
+
+Of these, one answer follows the running engine rather than the language: `nodesNamedLower` (both
+its paths) folds names with `toLowerCase`, whose mapping outside ASCII is the running Node's
+Unicode version. The port folds with the case tables of that version (`jsstring::to_lower_case_with`
+on `jsunicode::runtime()`, the version the loader hands over at load; never Rust's own
+`to_lowercase`). When the kernel holds no tables for the running version and a name of the list is
+outside ASCII, the lookup is not exact whatever the name asked (a name outside ASCII can fold to
+an ASCII one: U+212A to `k`): `nodes_named_lower` answers `None` and builds no index (the list
+remembers that it could not), and the port defers. An all-ASCII list needs no tables. The list's
+index remembers the tables it was folded with; asked with others (`nodes_named_lower_in_with`, the
+test entry that names a version, never the route), it answers by a pass and keeps nothing. U+A7CE
+folds to U+A7CF under 17.0 and to itself under 16.0, and the test holds both. Nothing else here reads
+Unicode data, uses a regular expression of the regex layer (so nothing here depends on the V8
+version), sorts with a comparator that ties (`importsReadBy` sorts places, each once), iterates a
+`Map` other than in insertion order, or formats a number outside the test support.
+
+### How they were proven
+
+`scripts/resolve-lookups-proof.mjs` runs both engines on the same lists and compares every answer as
+text: `L` for the very list a lookup was asked of, else the places of what it returned, in order (so
+identity and order are both compared). A node list crosses as the route writes it (`writeNodes`) to
+`debugResolveLookup`, which runs each module's `debug_step`; `__tests__/kernel-resolve-lookups.test.ts`
+holds written cases from the references' own tests and comments, a bounded run of the script, the
+lifetime of the indexes (built once per list, their bytes given back with it) and two time bounds.
+
+- **Random** (`random`): 1,100,000 node lists over two seeds, of which 1,088,983 were compared and
+  11,017 held a node the kernel cannot read (a lone surrogate, a NaN, fractional or negative line) and
+  were refused, every one; every list was asked every lookup. 392,421 lists were below 64 nodes,
+  64,836 had a node that ends before it starts (no block index), 669,011 held lines past a billion.
+  89.2 million `nodesAroundLineIn` queries, 95.7 million each of `enclosingFn` and `enclosingValue`,
+  22.3 million each of `nodesNamedIn` and `nodesNamedLower`, 20.9 million `nodesUnder`. 1,000,000
+  import lists (433,138 below 16 imports), 41.0 million queries each of `importsBoundTo`,
+  `importsFrom`, `importsReadBy`, 82.0 million of `pythonMemberImports`. 100,000 texts (187 of a
+  megabyte or more), 33.4 million indexes each for `lineAt` and `makeLineAt`, `linesOf` (and whether
+  it is kept) on each, `firstIndexOfEach` on each. No difference.
+- **Real** (`real`): sixteen projects of fourteen languages (Express, Lodash, Zustand, Flask,
+  Requests, Gin, Sinatra, Slim, Axum, Okio, Spring PetClinic, Alamofire, LevelDB, jq, Dart's `http`,
+  MediatR): every file's list as the resolver's own context hands it out (2,518 files, 52,444 nodes),
+  every lookup at every line that starts or ends a node and the lines beside, on every name, every
+  owner and every lowered name in the file and on names that are not (909,072 queries); every file's
+  import mappings on every local name, source and dotted name made of them (7,337 imports, 116,908
+  queries). No difference. The context answers no import mappings for Swift, C#, Rust and Ruby files.
+- **The base**: `kernel-resolve-parity.test.ts` and check mode over Express, LevelDB and Zustand
+  (`resolve-parity.mjs`) give the base's counts and no difference.
+- **Planted faults**, each built alone into a binary and run through the Rust tests, the test file and
+  the script:
+
+  | Fault | Refused by |
+  |---|---|
+  | a block boundary off by one (a node left out of the block of its end line) | Rust (2), test file (5), random, real |
+  | the name index kept thread-wide by the list's handle | Rust (3), test file (2), random (a handle seen again) |
+  | `importsReadBy` without its sort by place after merging groups | Rust (1), test file (4), random, real |
+  | a list of exactly 64 nodes read as a few | test file (2), random, real |
+  | `nodesNamedLower` folding the name asked too | Rust (2), test file (4), random, real |
+  | `lineAt` counting `\r` as a line end | Rust (1), test file (3), random |
+  | `enclosingFn`'s tie broken towards the earlier node | Rust (1), test file (8), random, real |
+  | the line memo keyed by the line truncated (5.5 answered from 5) | test file (the bounded random run), random |
+  | an index's bytes never given back when its list goes | Rust (1), test file (1) |
+  | the fold falling back to Rust's `to_lowercase` when the version has no tables | Rust (2), test file (1) (the random and real runs fold with the running version's tables, which are held) |
+
+### What an index costs
+
+All the indexes of a list together, measured on lists shaped as a parser leaves them, hold 0.30 to
+0.41 times the bytes the session counts for the list itself (1,000 to 100,000 nodes; the name and
+lower-name indexes are most of it). A list of 40,000 nodes: 16.2 MB of answer, 5.6 MB of indexes when
+every lookup has been asked and 40,000 lines memoized.
+
+**Growth** (`resolve-lookups-proof.mjs growth`: lists shaped as a parser leaves them; the index
+built on the first lookup, then 25 passes over 2,000 lookups; medians of five; the port timed inside
+the kernel, the decode left out; Apple silicon, Node 22, the machine to itself). Measured on the
+binary before the last change to the block index, which then read every node three times; it now
+reads each node once into an array of block spans (an informal rerun of the build alone: 1.47 ms at
+100,000 nodes, 4.74 ms at 300,000, where it had taken 3.4 and 12.8). Build in ms, a lookup in ns,
+reference / port:
+
+| What | 1,000: build | lookup | 10,000: build | lookup | 100,000: build | lookup |
+|---|---|---|---|---|---|---|
+| `nodesAroundLineIn` | 0.091 / 0.007 | 44 / 7 | 0.081 / 0.105 | 30 / 7 | 0.748 / 5.205 | 34 / 8 |
+| `nodesNamedIn` | 0.086 / 0.114 | 66 / 24 | 0.485 / 0.717 | 81 / 27 | 3.363 / 4.722 | 78 / 21 |
+| `nodesUnder` | 0.051 / 0.032 | 52 / 18 | 0.491 / 0.370 | 64 / 28 | 4.715 / 5.049 | 73 / 26 |
+| `nodesNamedLower` | 0.053 / 0.122 | 65 / 28 | 0.621 / 0.925 | 69 / 29 | 3.866 / 8.320 | 50 / 29 |
+| `enclosingFn` | 0.013 / 0.009 | 71 / 21 | 0.079 / 0.092 | 71 / 25 | 1.514 / 2.756 | 111 / 75 |
+| `enclosingValue` | 0.012 / 0.008 | 65 / 21 | 0.075 / 0.080 | 63 / 25 | 0.779 / 7.361 | 81 / 69 |
+| `importsBoundTo` | 0.076 / 0.128 | 80 / 17 | 2.176 / 1.764 | 84 / 41 | 49.68 / 32.15 | 97 / 35 |
+| `importsReadBy` | 0.139 / 0.206 | 489 / 336 | 0.830 / 1.743 | 420 / 299 | 23.97 / 23.20 | 764 / 245 |
+| `lineAt` (lines of text) | 0.032 / 0.014 | 105 / 24 | 0.122 / 0.137 | 191 / 56 | 1.546 / 1.776 | 180 / 184 |
+
+A lookup costs the same at every size on both sides, the port's at or below the reference's; an
+index is built in time linear in the list (the time bounds of the test file hold 300,000 lookups in
+40,000 nodes and 400,000 lines of four megabytes to three seconds each, which a pass per lookup could
+not meet). `enclosingFn`'s build is the block index's plus one memo entry.
+
+## What the base does not have yet
+
+- **No port writes to the reference object yet.** `resolveRun` always encodes an empty write list;
+  only the record, the route (which applies the writes) and check mode (which compares them) know
+  writes. The first port that sets `nameTail` or the like fills the list.
+- **`resolveImport` with another reference.** When a port passes the run's own reference unchanged,
+  the route hands the member the caller's own object. A reference the port derives (`{...ref,
+  referenceName: x}`) is rebuilt from JSON on the route's side, so memos the import resolver keys by
+  the reference object and the answer's `original` are not the caller's; check mode will show it as
+  a difference wherever the reference's answer depends on that identity.
+
+- The regular-expression layer (a translator to the `regex` crate and `regress` behind one
+  interface) is a separate package; the three functions here write their patterns out by hand.
+- A port that returns effects outside the reference object (a deferral queue, `rememberNode` on the
+  kernel's answer) needs the record's effect list extended past the writes to the reference.
+- `iterateNodesByKind` streams by chunks through the callback; a synthesis pass over every node of a
+  kind will want the native backend.
+- Only the members the three functions read have been exercised on real projects
+  (`getFileLines`, `readFile`, `getNodeById`, `getNodesByQualifiedName`, `getNodesByName`,
+  `getSuperclassNodes`, `fileExists`); the others are typed, answered and covered by the codecs'
+  tests, and meet real data with the first package that reads them.
+- The per-call crossing (the hand-over, the run) is not optimized; the
+  pipeline's port removes most of it. `matchJsSuperCall`'s gate lets every TS/JS call by an
+  identifier cross (its first refusal is the line at the call, which only the context knows): on
+  nest 49,924 crossings for 43 answers that were not `undefined`.
+
+## The string form of the route, and `resolveImportPath`
+
+`resolveImportPath(importPath, fromFile, language, context)` (import-resolver.ts) turns what an
+import statement names into the project file it means. Its arguments are strings, not a reference,
+so it is routed by a second form of the route, and its port answers every import-bound resolution
+that reaches it: fifteen files call it, and the context member `resolveModuleFile` is it.
+
+### `routedStrings`
+
+```ts
+export const resolveImportPath = routedStrings('resolveImportPath', gate, resolveImportPathReference);
+```
+
+`routedStrings(name, gate, reference)` wraps a function of up to three strings and a context that
+answers a string or null; it is registered in `RESOLVE` like any port (`STRING_FORM` in
+`resolve/mod.rs` says which entries take strings), and runs through `resolveRunStrings` (lib.rs),
+which takes the strings where `resolveRun` takes a hand-over. A call:
+
+1. **Off** (as `routed`): the reference.
+2. **Kept with the reference** (counted `gated`): the gate is false, or the context has no session
+   that keeps. Unlike `routed`'s gate, this gate does not stand for the function's first refusals:
+   it says which calls the port answers at all, and a call it keeps is answered by the reference,
+   never refused. A context no resolver made is kept back because the port's memos are the
+   session's (below): the reference would keep a memo for that object for as long as it lives.
+3. **A string the kernel cannot hold** (a lone surrogate in any of the three): deferred, the
+   reference answers.
+4. **On**: the kernel answers; its record (`encode_strings`) carries the answer and the **effects**
+   the port returned (`noteModuleConfigFile` calls, in order), which the route performs on the
+   context, as the reference would have.
+5. **Check**: the reference runs with `context.noteModuleConfigFile` recording what it notes (and
+   still noting it), then the kernel; the answers and the two lists of effects must be equal, in
+   order. Then both run again with the same strings: the second answers must be equal and neither
+   may note anything (the memo's effect). The first difference throws `KernelResolveDifference`;
+   the reference's answer is returned and its effects stand.
+
+**Effects in the reference form.** The record of `resolveRun` now carries the effects too (after
+the writes, only when there are some), and `routed` performs them when on. In check mode the files
+the reference noted are compared, as a set, with those the kernel's run noted: through the record,
+and through the host (a member answered by the reference's own code notes for itself during the
+kernel's run). A set, because `noteModuleConfigFile` adds to one, and the two engines can note in
+another order when one answers a nested call directly and the other through the member.
+
+**How a ported caller reaches it.** A port that calls `context.resolveModuleFile?.(s, f, l)` calls
+`import_path::resolve_module_file(ctx, s, f, l)`: `None` without the member; the port itself when
+the context's member is `resolveImportPath` on that very context (`module_file_is_self`: the route
+sets bit 48 of the presence for a context `markKernelModuleFileSelf` names, which the resolver does
+for its own context; a view spreads the base's member, which resolves against the base, so a view
+is never marked) and the context keeps memos; the host's member otherwise, or where the port is
+not exact. One limit for the port that first uses it: while `resolveOneWith` runs a view, the
+resolver's `this.context` IS that view, so the base's member resolves against the view at that
+moment; a ported caller handed the base context during a view's resolution would take the direct
+path on the base. Today every strategy is handed the view, never the base, inside a view's run. A direct answer's effects join the run's effects, which the record carries.
+`probeModuleFileFromKernel` (test support) shows both paths: the direct one calls the member 0
+times and returns the effect, the other calls it once and the member's own code notes the file.
+
+### The port
+
+`resolve/import_path.rs` (the dispatcher and its memo, relative and aliased imports, the extension
+tables, a folder's `package.json` `main`, emitted `.js` specifiers, the app's own config,
+`isExternalImport`, COBOL copybooks, the C and C++ include-directory search),
+`resolve/module_config.rs` (`applyAliases`, `aliasAndBaseUrlCandidates`, `escapesRoot`,
+`resolveWorkspaceImport`, `workspaceImportTargets` and what they call), `resolve/python_modules.rs`
+(the module index and its declared roots: pyproject, setup.cfg, pytest and Pyright settings) and
+`resolve/jsonc.rs` (`jsonc-parser` 3.3.1's `parse`, for `pyrightconfig.json`). Node's `path` is
+`crate::jspath` (see kernel-js-semantics.md, "Node's path"); `JSON.parse` of a `package.json` is
+`crate::jsjson`. Every file read and existence test goes through the context: the closure calls no
+`fs` itself.
+
+Each module's comment lists its quirks, kept: a relative import may leave the project root (only
+`relativeDirectoryMain` and `applyAliases` refuse one); `target.replace('*', captured)` reads `$`
+patterns in the captured text; a COBOL file with no `.` has its last character as its extension; a
+workspace import that resolves to `''` is no workspace import to `isExternalImport`; the nearest
+alias map is asked only for a non-empty `fromFile`; a context without `isIndexedFile` or
+`isDeclaredPackage` indexes every file and declares every package; `findSourceForEmittedSpecifier`
+stops at the first emitted extension a path ends with; `builtSourcesOf` reads the first folder
+only; `isWithin(dir, undefined)` compares with the text `undefined/`; jsonc-parser's `__proto__` key
+sets the object's prototype, through which `extraPaths` is then read.
+
+**Patterns.** No pattern of the closure is built at run time. Twelve run through the
+regular-expression layer (`jsre_try!`, the TOML and INI readers), every one translated (tier 1) in
+`jsre-inventory`; those with a line anchor under `m` go to tier 2 through the line guard on a text
+holding `\r`, U+2028 or U+2029. The rest are written by hand beside their source: `/\\/g`,
+`/\.h$/`, `/^\uFEFF/`, the four emitted extensions, `indexedSpelling`'s
+`/\/\/|(?:^|\/)\.\.?(?:\/|$)/`, `BROWSER_GLOBAL_READ` (a lookbehind), `BUILD_ROOT`,
+`BUILD_FORMAT`, `EMITTED_EXTENSION`, the URL scheme, `/\/{2,}/g`, Python's `/^\.*[\w.]*$/`,
+`/^\.+/`, `/\./g`, the quote and slash trims of `declaredPythonRoots` and `iniTables`.
+
+**The gate.** Every language of `LANGUAGES` (types.ts). Any other string stays with the reference,
+which reads `EXTENSION_RESOLUTION[language]` from `Object.prototype` for a name such as
+`constructor` (and throws). Nothing else is gated out: every family the closure serves is
+answered. A call defers (and is counted) when a value cannot cross exactly (a lone surrogate in
+an argument, a path, a member's answer), when a case mapping outside ASCII meets a Node whose
+Unicode version the kernel does not hold (`toLowerCase` of COBOL stems, `path.win32`'s), when a
+pattern has no exact tier under the running V8, or when `pyrightconfig.json` nests past 200 levels
+(where the reference's recursive parser would meet the stack).
+
+### Its memos, and where they live
+
+| Reference memo | Cleared in the reference | In the kernel |
+|---|---|---|
+| `importPathMemos` (`language\0fromFile\0importPath`) | `clearImportResolverMemos(context)`, from the resolver's `clearCaches` | `ImportMemos::paths` |
+| `cppIncludeSearches` (`language\0importPath`) | the same | `ImportMemos::cpp` |
+| `cobolCopybookIndexes` | the same | `ImportMemos::cobol` |
+| `pythonModuleIndexes` (with its `headsByName`) | the same | `ImportMemos::python` |
+| `lastIniTables` (the last text split, process-wide) | never (keyed by the text) | none: the tables are read again; the answer is the same |
+| `IMPORTS_BY_SOURCE` (import-lookup.ts) | with the mapping array | the `ImportList` of RES-2 |
+
+`ImportMemos` is kept per session and per view (`Session::import_memos`), one per context object as
+the reference keeps one per object, and dropped when the reference's become unreachable:
+- the resolver's own context: `clearImportResolverMemos` calls `dropKernelImportMemos(context)`
+  (`resolveDropImportMemos`);
+- its views: `clearCaches`, where the resolver lets go of the mockless view and every
+  class-expression-free view (it replaces the fields and the two `WeakMap`s that hold them), calls
+  `releaseKernelViews(this.context)` (`resolveDropImportMemosExcept`): the memos of every view of
+  the session but the resolver's own context go. This is exact because `clearCaches` is the only
+  place the resolver drops a view, and every view of the session is dropped there: a mockless view
+  is replaced only after `clearCaches` set it to null (its base is always the resolver's context),
+  and the two maps are replaced nowhere else. Not a garbage-collection callback: the count is right
+  at once. (`lastResolved` keeps the last view of `resolveOne` alive until the next one, for
+  `parkable`, which reads it for that very reference right after it is resolved, never across a
+  `clearCaches`.)
+
+They do
+NOT go with the session's epoch: the epoch also moves at `warmCaches`, `adoptProjectScans` and
+`getModuleConfigSnapshot`, where the reference keeps its memos, and a port that dropped its own
+there would answer again (with the warmed `fileExists`) where the reference answers from its memo,
+and would note a manifest the reference does not note again. Nor are they counted in the byte
+budget, for the same reason; they hold what the reference holds. A view's memos go with the view's
+id (a new context object is a new view, as it is a new key of the reference's `WeakMap`), the
+session's with the session. A run that defers stores nothing in them; the reference then answers
+and memoizes, so the next same call is computed by the port where the reference hits its memo: the
+answer is the same unless the context's answers changed in between (check mode would then show
+it). The other memos `clearImportResolverMemos` drops (`exportedSymbolMemos`, `fileExportIndexes`,
+`luaFileBasenameIndexes`, `PROJECT_FOLDER_SUFFIXES`, `pythonStarExportMemos`) are not read by this
+closure.
+
+### What the context hands out
+
+- `getProjectAliases`, `getNearestAliases`, `getWorkspacePackages` cross as `<identity>\u0001<json>`:
+  the route gives each object the kernel's id once (`identifiedJson`, a `WeakMap`) and writes its
+  JSON once (the loaders never change a map they handed out). The kernel keeps the answer for the
+  epoch and parses each identity once per epoch (`Session::parsed`), so `nearest !== rootMap` is
+  `nearest.id != root.id`, a pattern list keeps its order, and a workspace map is asked by name and
+  by directory from maps built once. `get_project_aliases` and its siblings still answer the JSON
+  alone.
+- `getCppIncludeDirs`, `getGoPackageDir`, `isIndexedFile`, `isDeclaredPackage`, `fileExists`,
+  `readFile`, `getAllFiles`, `getNodesByKind`, `getNodesInFile`, `getImportMappings` stay members,
+  kept by their rules in the table above.
+- `process.cwd()` and `process.env['=X:']` are host helpers (`processCwd`, `driveCwd`), asked only by
+  a `path` function that needs them, the working directory once per run.
+
+### How it was proven
+
+- **Check mode** over 34 projects, cloned shallow (`scripts/resolve-parity.mjs`, one resolution
+  thread; calls / answered; gated, deferred, differences and failures 0 on every one; one parse worker):
+
+  | Family | Project @ commit | Calls (all answered) | Of them a file |
+  |---|---|---|---|
+  | JS/TS | colinhacks/zod @ 9758cb66 | 57,507 | 31,960 |
+  | JS/TS | excalidraw/excalidraw @ 02fbf77d | 75,366 | 67,638 |
+  | JS/TS | jaredpalmer/formik @ 91475adb | 3,747 | 1,718 |
+  | JS/TS | npm/cli @ 62337349 | 35,674 | 6,662 |
+  | JS/TS | vuejs/core @ fc6940a2 | 39,220 | 36,532 |
+  | Vue | antfu/vitesse @ a8785264 | 970 | 32 |
+  | Svelte | huntabyte/shadcn-svelte @ 7da90a37 | 121,303 | 12,557 |
+  | Svelte | skeletonlabs/skeleton @ 61e36f2a | 45,665 | 24,702 |
+  | Svelte | sveltejs/realworld @ df796708 | 338 | 46 |
+  | Astro | onwidget/astrowind @ 14e1a691 | 2,392 | 1,532 |
+  | Astro | satnaing/astro-paper @ 217c4e33 | 1,121 | 656 |
+  | Astro | withastro/starlight @ 29c3c9d8 | 10,624 | 3,279 |
+  | Python | LagoLunatic/wwrando @ 99281a37 | 6,989 | 1,155 |
+  | Python | PriorLabs/tabpfn-client @ 5d506eaa | 12,425 | 3,976 |
+  | Python | obsei/obsei @ cd3e51cd | 14,495 | 5,969 |
+  | Python | pallets/flask @ 49943b5a | 5,307 | 2,640 |
+  | Python | psf/requests @ 76dfda3d | 4,297 | 2,035 |
+  | Python | turicas/rows @ ac41be21 | 6,523 | 2,947 |
+  | Python | zopefoundation/zope.interface @ c3a31aca | 3,896 | 2,626 |
+  | Go | gin-gonic/gin @ eb4d4b52 | 3,059 | 0 |
+  | Go | go-chi/chi @ 7a71d409 | 421 | 0 |
+  | Go | spf13/cobra @ adbc8813 | 164 | 0 |
+  | C/C++ | google/leveldb @ 29465588 | 1,390 | 1,011 |
+  | C/C++ | jqlang/jq @ 2fea8e43 | 638 | 21 |
+  | C/C++ | libuv/libuv @ 26f0ed0d | 3,365 | 756 |
+  | C/C++, compile database | davemoore22/sorcery @ 7d6aa90c | 3,626 | 0 |
+  | C/C++, compile database | fenrus75/powertop @ ff1ebb0c | 2,173 | 40 |
+  | C/C++, compile database | libclang-vim/libclang-vim @ d0fa9432 | 74 | 0 |
+  | COBOL | aws-samples/aws-mainframe-modernization-carddemo @ 59cc6c2f | 356 | 285 |
+  | COBOL | openmainframeproject/cobol-programming-course @ 780b1c96 | 3 | 0 |
+  | COBOL | zosconnect/sample-cics-api-first @ c756eea2 | 16 | 16 |
+  | PHP | PHPMailer/PHPMailer @ ad15bcbb | 310 | 0 |
+  | PHP | bcit-ci/CodeIgniter @ 3658d731 | 39 | 0 |
+  | PHP | slimphp/Slim @ a5deedcc | 1,883 | 762 |
+  | All | 34 projects | 465,376 | 211,553 |
+
+- **Function against function on data** (`scripts/resolve-import-path-harness.mjs`): the same
+  projects' file lists and config texts as a `DataContext` and as the reference's context; calls
+  from each project's own imports with their extension dropped, swapped and doubled, behind `./` and
+  `../` chains up to and past the root, as a directory, with a trailing slash, in another case, an
+  alias prefix alone, again (memo hits) and under a second language. Compared per call: the answer,
+  the effects and every member asked, in order. Two seeds over the 34 projects (up to 300 importers
+  a language a project): 332,874 and 330,613 calls, of them 36,477 and 35,848 answered by a file;
+  per language (seed 2) TypeScript 75,413, C++ 51,447, Python 50,291, TSX 30,424, C 29,796, JavaScript
+  28,702, Svelte 25,132, Astro 13,020, Go 11,377, PHP 9,796, COBOL 4,997, Vue 217. No difference, no
+  deferral.
+- **With the resolver workers allowed** (excalidraw, obsei, shadcn-svelte; every thread counted):
+  243,573 calls, all answered, no difference.
+- **The config readers** (`scripts/import-path-readers-proof.mjs`: `iniTables`, `tomlPathList` three
+  ways, `iniPathList`, `pythonImportRootAt` twice, `pyrightExtraPaths`, `declaredPythonImportPaths`,
+  `declaredPythonRoots`), on texts of their own vocabulary (every kind of table header, the keys,
+  quotes, brackets, comments, `\n`, `\r\n`, a lone `\r`, U+2028, paths that climb, are absolute
+  or hold a variable, `é`, a lone surrogate): a million texts a reader, two seeds. No difference, none
+  not exact.
+- **The test file** (`__tests__/kernel-resolve-import-path.test.ts`): the tables, the written cases
+  of the reference's own tests (resolution.test.ts, tsconfig-baseurl-imports, import-emitted-specifier,
+  python-declared-import-roots, the C include cases), the route in check, on and off, the gate, the
+  memos' lifetime, a ported caller's two paths, the win32 branches (below), and time bounds.
+- **The views a resolver drops**, through the real resolver: a project with a class expression,
+  indexed, then one file edited and synced 25 times, in check mode. Views holding import memos: 2
+  after the index (the resolver's own context and its class-expression-free view), then 1 after
+  every sync (`clearCaches` dropped the base's memos and every view's; the changed file's references
+  are resolved through the new view). The answers after the last sync agree with the reference.
+- **What the memos hold** (the index's peak, read just before each `clearCaches`, which the index's
+  last step calls; one parse worker): shadcn-svelte, the largest project by calls, 18,546 keys
+  (`importPathMemos` and `cppIncludeSearches`) over 2 views, about 3.75 MB in the kernel, and 18,546
+  entries over 2 context objects in the reference with the route off; excalidraw 6,533 keys, about
+  1.25 MB, and 6,533 entries. Both are empty at the end of the index. They stay outside the byte
+  budget, as the reference's stay outside any.
+- **Both flavours, on every platform.** On Windows the reference reads bare `path.x` as
+  `path.win32`. The data entry (`DataContext`, `debugResolveImportPathOnData`) reads a bare `path.x`
+  as the platform's flavour unless the data says `"windows"`, as a resolver's context does; the first
+  version read it as posix everywhere, which made two cases of the test file fail on Windows (a
+  relative project root; nearest-against-root alias maps and a `baseUrl`, written with Windows
+  directories) while a real index there was right. Every case the test file runs on data now runs in
+  both flavours: the platform's own, and the other platform's, emulated (`asFlavour`,
+  `referenceUnder`, `withProcess` in the harness): the compiled reference loaded afresh with
+  `require('path')` standing for that flavour in every module of it (its `path.posix` stays posix),
+  `process.cwd()` answering a directory of that platform (`C:\work`, or `C:\work\a\b` beside a
+  relative root) and `process.env` holding its drive directories (`=C:`, `=D:`), the data's root and
+  every alias map's `baseUrl` written as that platform writes them, and the kernel told the same. The
+  harness does the same (`--flavour both`, the default): over the 34 projects, 334,454 calls in each
+  flavour, no difference. What only a real Windows run shows: Node's own `isWindows` true (the
+  emulated reference runs `path.win32` on a host where it is false; the two differ only on
+  `win32.resolve`'s fast path for the working directory, which no call of the closure takes with a
+  working directory holding `/`), `process.env` matching `=C:` in any case (the emulation's
+  `process.env` is a plain object), the real working directory and drive directories, a checkout with
+  CRLF in every text, and a file system that answers in any case.
+- **Planted faults**, one at a time in a copy, each built into a binary of its own and run through
+  the test file, the harness (six projects), check mode (three projects), the path proof (size 3 and
+  20,000 random calls a function) and the readers proof (20,000 texts a reader):
+
+  | Fault | Refused by |
+  |---|---|
+  | the posix flavour where the reference's line is a bare `path.` (`resolveRelativeImport`) | test file (7: the other flavour, emulated, and the win32 branches), harness (both flavours) |
+  | an extension list in the wrong order (`.tsx` before `.ts`) | test file (9, the tables among them), harness |
+  | the memo key missing the language | test file (3), harness |
+  | `nearest` compared by content where identity decides | test file (the identity case, 1), harness (the members asked) |
+  | `noteModuleConfigFile` made on the memo's hit path | test file (9), harness, check mode |
+  | a `..` that leaves the root accepted (`relativeDirectoryMain`) | test file (the `package.json` main case, 1: the members asked) |
+  | `relative` case-sensitive on win32 | test file (2), the path proof |
+  | an index built per call (the Python module index never kept) | test file (1), harness (the members asked) |
+  | a workspace import resolving to `''` taken as one by `isExternalImport` | test file (the workspace case, 1) |
+  | the import memos dropped with the session's epoch | test file (the memos' lifetime, 1) |
+  | `tomlPathList`'s basic-string escape not taken | test file (2: the reference's own written case) |
+  | the posix flavour where `resolveImportPathUncached`'s `fromDir` is a bare `path.join` / `path.dirname` | test file (the other flavour, emulated: an importer written with backslashes, one above the root; before those two calls were added, nothing) |
+  | the posix flavour where `applyAliases` is a bare `path.resolve` / `path.relative` | test file (the other flavour, emulated) |
+  | the posix flavour where `aliasAndBaseUrlCandidates`' `baseUrl` is a bare `path.resolve` / `path.relative` | test file (the other flavour, emulated) |
+  | the data entry reading a bare `path.` as posix on every platform (the cause of the Windows failures) | only on Windows, where it is a different binary: the two cases of the test file there (on another platform it is the same code) |
+  | the views' memos kept when `clearCaches` drops the views (`resolveDropImportMemosExcept` a no-op) | test file (the real resolver synced 25 times: the views grow 2, 3, … where they stay at 1) |
+
+  Check mode over three real projects refused only the fault on the memo's hit path: the others change
+  an answer only on shapes those projects do not hold, or change only which members are asked, which
+  the harness and the test file compare and check mode does not. The comparison of every member asked
+  (the harness's trace) was added for the identity fault, which no answer shows: the root map tried
+  again after an equal copy gives the same candidates.
+- **Growth** (`scripts/resolve-import-path-growth.mjs`: a project of 1,000, 4,000 and 16,000 files
+  with as many imports, each call on one context, so an index is built once by the first call that
+  needs one; milliseconds, median of three interleaved runs; the port timed inside the kernel on a
+  `DataContext`, the reference on the same model; Apple silicon, Node 22, measured as a one-core
+  sweep beside other jobs, NOT under the heavy lock, which the platform runs held: read the ratios,
+  not the times):
+
+  | Shape | 1,000 ref / port | 4,000 | 16,000 | 16,000 / 1,000, ref | port |
+  |---|---|---|---|---|---|
+  | relative (TS) | 3.5 / 3.0 | 10.0 / 8.9 | 40.1 / 39.2 | 11.4 | 12.9 |
+  | tsconfig paths | 2.8 / 2.7 | 12.4 / 10.9 | 37.3 / 45.0 | 13.5 | 16.9 |
+  | workspace, 50 packages | 4.4 / 2.3 | 17.0 / 10.0 | 67.9 / 40.3 | 15.4 | 17.2 |
+  | Python modules | 4.0 / 1.6 | 9.5 / 6.1 | 39.6 / 25.3 | 9.9 | 16.1 |
+  | C include directories (10) | 7.2 / 6.1 | 16.7 / 25.2 | 65.7 / 104.6 | 9.1 | 17.0 |
+  | COBOL copybooks | 1.3 / 1.0 | 5.6 / 4.2 | 19.2 / 19.5 | 14.4 | 20.3 |
+  | workspace, packages = files / 10 | 7.6 / 2.7 | 86.2 / 22.2 | 1,302.1 / 209.0 | 172.0 | 78.4 |
+
+  One file with 100,000 imports: 204.7 ms in the reference, 219.2 in the port. Every shape is linear
+  in both (16 times the imports, 9 to 20 times the time) but the last: **the reference is not linear
+  when the workspace's packages grow with the files**, because `longestName` reads every package
+  name (and `scopedPackage` every name of each manifest above the file) for each import; the port
+  reads them the same way, as the reference does, and is quadratic there too. Not fixed here.
+- **Speed** (reported, not a gate; `scripts/resolve-import-path-speed.mjs`: every import mapping of
+  an indexed project through the routed function, caches cleared each round, medians of seven,
+  interleaved, the same informal conditions): excalidraw, 10,789 imports, route off 117.3 ms, on
+  84.7 ms; shadcn-svelte, 11,846 imports, off 94.5 ms, on 131.0 ms. Each call crosses once (the
+  hand-over is the three strings; the answers of `fileExists` and the module configuration are kept
+  for the epoch), and where the reference answers from its memo or after one probe the crossing costs
+  more than it saves.
+
+## Import mappings and re-exports
+
+`extractImportMappings(filePath, content, language)` and `extractReExports(content, language)`
+(`src/resolution/import-resolver.ts`) read a file's text into the list of what it imports and the
+list of what it re-exports. They answer the context members `getImportMappings` and `getReExports`
+and `module-importers.ts`'s import reader, so every import-bound resolution reads their lists. They
+are ported whole in `resolve/import_mappings.rs`, with their closure: the dispatcher by language;
+`extractJSImports` with `splitSpecifierList`, `cleanSpecifierList`, `withoutJsDocPrefixes`,
+`unquoteSpecifier`, `parseSpecifier` and `SIMPLE_ESCAPES`; `pythonFromImports` and
+`extractPythonImports`; `extractGoImports`, `goImportsEnd` and `goAssumedPackageName`;
+`extractJavaImports`; `extractPHPImports`; `extractCppImports`; `stripJsComments`;
+`extractPythonReExports`; and the patterns built at run time from `JS_IDENT`, `JS_STRING`,
+`SPECIFIER_NAME`, `TYPE_MODIFIER` and `SPECIFIER_LIST` (`SPECIFIER_ALIAS`, `SPECIFIER_PLAIN`,
+`ES_IMPORT_RE`, `WILDCARD_REEXPORT_RE`, `NAMED_REEXPORT_RE`), with every regex literal the closure
+holds. Python's text goes through `strip::strip_comments_for_regex(…, "python")` (twice for the
+imports, as the reference strips in the dispatcher and again in `extractPythonImports`), Go's
+through `strip_comments_for_regex(…, "go")`. Nothing is routed: they are leaves a later port reaches
+through the context.
+
+| Reference | Port | Answer |
+|---|---|---|
+| `extractImportMappings(filePath, content, language)` | `import_mappings::extract_import_mappings(file, &units, language)` | `Option<Mappings>`: the list as `getImportMappings` hands it out (an `ImportList`, so `imports_bound_to` and its siblings take it as it is); `None` is "not exact" |
+| `extractReExports(content, language)` | `import_mappings::extract_re_exports(&units, language)` | `Option<Rc<Vec<ReExport>>>`, `getReExports`' type |
+| `stripJsComments(content)` | `import_mappings::strip_js_comments(&units)` | the text (this closure's own stripper, not `stripCommentsJavaScript`) |
+
+The `_with` forms take the Unicode tables to read (a test names a version); the plain forms read
+the running Node's (`jsunicode::runtime()`). The text is UTF-16 units (a `SourceText` derefs to
+them); every offset is a unit.
+
+### The matchers
+
+Every pattern is a plain function beside its JavaScript source, none through the regex layer:
+
+- The five built at run time hold a lookbehind and lookaheads under `u`; `ES_IMPORT_RE` holds a
+  positive lookahead inside an optional group, the shape the layer refuses ("V8 answering two
+  ways"), and the layer's tier 2 is many times slower than V8 on patterns that run over every
+  JavaScript file whole.
+- The literals anchored per line (`^…` under `m`: Python's two, Go's `goImportsEnd`, Java's, C's
+  include) run over a whole file. The layer hands a text holding `\r` (every CRLF file) to its tier
+  2, whose backtracking from every line start of a blank run is quadratic in the run, as V8's is.
+- The rest are small (an item's name, an escape, an extension) and cheaper as a few comparisons.
+
+So the port reads no V8 profile and takes no tier: nothing of it depends on which V8 runs. They are
+plain functions, not tier-3 registrations (`jsre/hand.rs`), because each hands back its captures as
+spans the caller cuts the text with, asks Unicode properties of the tables the caller passes (the
+version step) and can answer "not exact", none of which `HandMatcher` carries.
+
+Each is the specification's reading because the engine's backtracking has, at each point, only the
+choices the function tries, in the order it tries them. The argument repeats through the module
+(each function's comment says it for its pattern):
+
+- **A greedy run followed by a unit the run cannot hold.** Every blank run in these patterns is
+  followed by a keyword, a name, a brace, a quote or a `*`, none of which is a blank: a run given
+  back leaves a blank where that unit is wanted, so only the whole run can match. The same holds for
+  a name followed by a blank or a `=`, a path followed by a quote, a list followed by its brace.
+- **The few real choices** are tried in the engine's order: `ES_IMPORT_RE`'s modifier (`typeof`,
+  `type`, `defer`, then none), its default binding (taken, then skipped: `import from 'x'`), the
+  namespace identifier that gives back the `from` it ends with (`* as nsfrom 'x'` binds `ns`; only a
+  run ending just before a `from` at the identifier's end can be followed by the clause), the
+  `as` group of a wildcard re-export (identifier, shorter identifier, string, none), Python's empty
+  module (`from[ \t]+` giving one blank back) and its list's last blank given back to the line run,
+  Go's empty block list given one blank, Java's `static` (taken, then read as the class), its
+  `name.*` (the run one unit shorter), its alias and its `$` before a shorter blank run
+  (`\s*(?:;|$)` under `m`), PHP's alias.
+- **Code points under `u`:** a pair is one code point for the identifier classes and the
+  lookbehind (`cp_at`, `cp_before`), a lone surrogate is a code point in no property; `[^'"]` and
+  `.` span the same units whether a pair is read as one or two.
+- **Leftmost start:** the scan tries the places a match can start (a keyword, a comma, a line
+  start) in order and moves on from a match's end, as a global `exec` loop and `matchAll` do.
+
+Where the reference reads the text more than once, the port reads it once and gives the same
+answer: the next quote, brace or `)` is remembered from where it was last looked for (`NextOf`: a
+query between where it looked and what it found has the same answer), a line start inside a blank
+run that an earlier line start of the run already failed on is passed (the run reaches the same
+keyword from each), Java's unclosed `/*` is looked past once (no later opener has a closer either),
+Go's two `lastIndexOf`s move forward with the matches.
+
+### Not exact
+
+`None` when the answer cannot be given exactly, and the caller then defers to the reference:
+
+- **A property outside ASCII with no tables.** `\p{ID_Start}`, `\p{ID_Continue}` (the JavaScript
+  patterns) and `\p{L}`, `\p{Nd}` (`goAssumedPackageName`) follow the running Node's Unicode
+  version. They are read from the kernel's tables of that version (or of the version a test
+  names); ASCII is answered from its definition (a Rust test holds it equal to every table). With no
+  tables held for the version, a property asked of a code point outside ASCII makes the answer not
+  exact. Properties are asked lazily, in the order the engine's backtracking asks them, so a text
+  whose answer turns on no such property (an all-ASCII file, or one whose only non-ASCII units are in
+  strings and comments the patterns never test) is exact without tables.
+- **A field the kernel cannot hold.** `ImportMapping` and `ReExport` hold Rust strings; a name or a
+  source holding a lone surrogate (from the text, or from an escape such as `"\uD800"`) makes the
+  answer not exact. Only for a field the reference pushes: `import from '<lone surrogate>'` binds
+  nothing and is answered exactly (the first random run found the port answering it "not exact",
+  the source made a string before anything was pushed).
+
+The version step: U+10940 is `ID_Start` and `L` in Unicode 17.0 and in neither in 16.0.
+`import \u{10940} from 'm'` binds `\u{10940}` under 17.0 and nothing under 16.0;
+`import "a/go-\u{10940}b"` adds the assumed name `\u{10940}b` under 17.0 only; under a version the
+kernel does not hold (15.1) both are not exact, and `import a from 'é'` (no property asked) is exact.
+
+### Quirks kept
+
+The module's comment lists them; in short: Python stripped twice; `import from 'x'` matched with
+nothing bound; `nsfrom`; a list ends at the first brace of either kind and a source at the first
+quote of either kind; `export * as "" from 'x'` a wildcard and a string-named namespace kept with
+its escapes, where a string-named specifier is decoded (`\u{…}` past U+10FFFF and a bare `\u` or
+`\x` read as the letter); `stripJsComments` reads every kind of string across lines, blanks an
+unclosed block comment to the end with one space and knows no regex literal; a JSDoc `@import`
+list loses a `*` at each line start (after any of the four line terminators) unless `/` follows;
+`require('./x')(…)` binds nothing, a destructured item that is no `a: b` is bound as its trimmed
+text; Python's `from  import x` reads an empty module and is skipped, `import a.` binds the empty
+name, `^` holds after `\r`; Go's imports end at the first `func`/`type`/`var`/`const` line where
+`lastIndexOf('/*')` is not after `lastIndexOf('*/')` (`/*/` counts as closed), a block's name may
+start inside a word, the assumed name is cut at the running version's `[\p{L}\p{Nd}_]`; Java strips
+block comments then line comments, `^\s*` crosses lines, `import static;` imports a class named
+`static`; PHP's `use` matches inside a word; C's name loses one of nine extensions only at its end.
+
+### Growth, and where the reference reads more than the text
+
+`resolve-imports-proof.mjs growth`: each function on six shapes per family (imports alone, `{`
+lists or parentheses left open, long blank runs between `import` and its clause, `export` lines
+that re-export nothing, comment openers that never close, one long line) at 0.3, 1.2 and 3.9 MB;
+the median of three interleaved runs, the port timed inside the kernel with its answer written as
+JSON; the reference skipped at a size where its last time grown with the square of the size would
+pass 20 seconds (a probe at a sixteenth of the first size counts as the last). Taken as a one-core
+sweep beside other jobs, not under the heavy lock, so the ratios between sizes are the measurement,
+not the times. Linear is 4 and 13.
+
+The port is linear on all 48 rows: 1.2 MB costs 3.5 to 4.5 times 0.3 MB and 3.9 MB 11.0 to 14.7
+times, except three rows of 0.1 ms at 0.3 MB, which read up to 6.0 and 18.0 (timer noise at that size). The first run found one
+row that was not: Go's imports, 43, 504 and 6,187 ms, from a name looked up by a pass over a list
+once per import (the explicit names and the assumed names); with hash lookups in insertion order it
+is 8.1, 31.9 and 107.2 ms, and the test file now holds every shape to a ratio of the time at four
+million units to one million, which refuses that lookup restored.
+
+The reference is not linear on these (ms at 0.3 / 1.2 / 3.9 MB):
+
+| Function | Shape | Reference | Port | Why |
+|---|---|---|---|---|
+| `extractImportMappings`, `extractReExports` (Python) | `from m import (a, b` left open, blank lines after | 1,747 / skipped / skipped | 10.4 / 41.5 / 134.4 | `\([^)]*\)` reads to the end from each `(`, then the line alternative is tried |
+| `extractImportMappings` (Go) | `import (` left open | skipped at every size (the probe) | 0.9 / 3.7 / 11.5 | `[^)]+` reads to the end from each `import (` |
+| `extractImportMappings` (Java, Kotlin) | `/* import a.B;` never closed | 696 / 10,957 / skipped | 0.8 / 3.1 / 10.6 | the lazy `[\s\S]*?\*\/` reads to the end from each `/*` |
+| `extractImportMappings` (C, C++) | `#include <a.h` never closed, CRLF blank runs | 3,801 / skipped / skipped | 0.4 / 1.6 / 4.7 | `[^>"]+` reads to the end from each `#include` |
+| `extractReExports` (TypeScript) | every shape but the open comment | 4.7–5.0 / 37–47 / 149–172 (31 to 37 times for 13) | 0.4–1.4 / 1.8–5.6 / 5.6–18.4 | not measured further; `stripJsComments` builds its text a unit at a time |
+
+**Speed** (reported, not a gate; `resolve-imports-proof.mjs speed`, the same one-core sweep,
+medians of five): every file of each project through each function, the reference, the port
+inside the kernel, and the port through the debug entry (the text framed, crossed and the answer
+parsed back as JSON):
+
+| Project | Files | `extractImportMappings` ref / port / entry (ms) | `extractReExports` ref / port / entry (ms) |
+|---|---|---|---|
+| React | 4,481 | 53 / 59 / 101 | 216 / 57 / 94 |
+| Pydantic | 3,170 | 100 / 42 / 66 | 61 / 29 / 51 |
+| Laravel | 3,218 | 18 / 24 / 63 | 3 / 1 / 32 |
+
+### How a later package answers the two members from Rust
+
+Today `JsContext::get_import_mappings` and `get_re_exports` call back into the resolver's own
+members, and keep the answer under (file, language) for the epoch. The reference's members
+(`createContext` in `src/resolution/index.ts`) are:
+
+- `getImportMappings(filePath, language)`: an LRU (`importMappingCache`, `resolveCacheLimit()`
+  entries, 5,000 unless `CODEGRAPH_RESOLVER_CACHE_SIZE` says otherwise) keyed by the **file alone**;
+  on a miss it reads `this.context.readFile(filePath)` (the resolver's `readFileCached`: the file
+  through `withoutLongRuns`, from its own content cache), answers and caches `[]` when the text is
+  absent or empty, else `extractImportMappings(filePath, content, language)`. The first caller's
+  language decides for every later one until the entry is evicted or `clearCaches()` empties the
+  cache; after an eviction the next caller's language decides.
+- `getReExports(filePath, language)`: the same shape (`reExportCache`, keyed by the file alone,
+  `[]` for an absent or empty text), with the language re-keyed by the barrel's own extension: a
+  name matching `/\.(?:d\.ts|[cm]?tsx?|[cm]?jsx?|ets)$/i` is read as `typescript`, one matching
+  `/\.py$/i` as `python`, any other with the caller's language (a `.vue` barrel asked by a
+  TypeScript reference is read as TypeScript).
+- `module-importers.ts`' `createImportReader` reads the disk itself (`fs.readFileSync(…, 'utf8')`,
+  not `withoutLongRuns`), keeps both lists per file in a `Map` with no bound, with the caller's
+  language for both functions.
+
+A package that answers these members natively reads the text through the context's `read_file`
+(the same text the reference's member reads), answers `[]` for an absent or empty text, calls
+`extract_import_mappings` / `extract_re_exports` with the reference's language (re-keyed by the
+extension for re-exports), and on `None` asks the resolver's member instead. To give the
+reference's answer it must also reproduce the cache that decides the language: key by the file
+alone, with the same LRU bound and order of gets and sets, emptied when `clearCaches()` empties it,
+or answer by the callback whenever a file is asked under a second language within an epoch. The
+kernel's own keeping by (file, language) is a different key from the reference's and is correct
+today only because it asks the resolver, which applies its own.
+
+### How they were proven
+
+`scripts/resolve-imports-proof.mjs` (with `resolve-imports-lib.mjs`) holds the port to the
+reference text for text: each text through each function, the reference's answer as
+`JSON.stringify` writes its list, the port's as `debugResolveLookup('extractImportMappings' |
+'extractReExports', …)` writes it (the same keys in the same order), or `null` for not exact, which
+counts as a match only where the reference's answer holds a lone surrogate. The reference is
+computed in two child Nodes, one per V8 regexp engine (`--regexp-interpret-all` and
+`--regexp-tier-up-ticks=0`, `resolve-imports-v8-worker.mjs`); a text the two answer differently is
+listed and not compared. No text was answered two ways on any run below (V8 12.4.254.21, Node
+22.22.0, Unicode 16.0, macOS).
+
+| Run | Texts | Non-empty answers | Not exact | Differences |
+|---|---|---|---|---|
+| Real files: 35 projects (`projects`) | 567,924 | 227,765 | 0 | 0 |
+| Every text of up to N tokens (`enumerate`) | 1,131,055,862 | 8,239,442 | 0 | 0 |
+| The import grammar (`grammar`) | 74,623,984 | 30,042,864 | 0 | 0 |
+| Random texts (`random`) | 32,000,000 | 164,202 | 364 | 0 |
+
+- **Real files**: every file of 35 shallow clones whose extension names a language (40,566 files,
+  190 MB; React and Relay with Flow's `import typeof`, Acorn's tests with ES2022 string names,
+  TanStack Query and Vite as barrel-heavy TypeScript monorepos, shadcn-svelte, Element Plus and
+  Starlight for Svelte, Vue and Astro, Pydantic and FastAPI for `__init__.py` re-exports and star
+  imports, controller-runtime and esbuild for grouped and aliased Go imports, kotlinx.serialization
+  and Okio for Kotlin's `import … as`, Livewire for PHP's grouped `use`, Redis, LevelDB, spdlog and
+  jq for both include forms, Sinatra as the language the dispatcher does not serve), each as
+  written, with CRLF line ends, and five damaged copies (cut at a random unit, a quote dropped, a
+  brace or parenthesis dropped, a comment opener inserted, the halves swapped), through both
+  functions under the file's language.
+- **Enumeration**: each family's vocabulary (`ALPHABETS`), its tokens side by side and one space
+  apart: the JavaScript vocabulary whole (33 tokens: the keywords, the punctuation, `from`, `type`
+  and `as` as names, `$`, `é`, a string name holding a comma and a brace, both quotes, white space of
+  each class and every line end, both comment openers, a backtick and `${`, `.` and `@`) to 5
+  tokens; the import and re-export statements (16 tokens) to 7; a list's inside (22 tokens) to 5,
+  wrapped in an import, a re-export and a JSDoc `@import`; `require` (17) to 6; Python (17) to 6;
+  Go (16) to 6; Java (14) to 7; PHP (9) to 7; C (11) to 7; and every language at 3 tokens for the
+  dispatch.
+- **Grammar**: each statement of the import grammar of each family (`GRAMMAR`), every gap as
+  nothing, a space, two or a line end, every slot from its values (a default binding named `from`,
+  `type`, `as` or `é`; a namespace `nsfrom`; lists with `type`, `typeof`, string names and
+  `default`; two statements so that the passes' order shows).
+- **Random**: a million texts per language (all 16) and function, up to 60 tokens of the family's
+  vocabulary and units a scanner might mistake (U+2028, U+2029, NUL, lone surrogates, astral
+  characters, `\r`, U+FEFF, U+3000, U+200C, U+10940). The 364 not exact are the texts whose
+  reference answer holds a lone surrogate, every one.
+
+`__tests__/kernel-resolve-import-mappings.test.ts` holds, in about four seconds of tests (50 of
+them, none above half a second here): every input the reference's own tests hand the two functions
+(453 texts captured from six test files, `fixtures/kernel-resolve/import-mappings-cases.json`, as
+written and with CRLF), every quirk above, the enumeration at three or four tokens both ways, the
+grammar of the other families, random and damaged texts in every language, the version step, the
+not-exact answers, and fourteen shapes of a text of four million units, each held to a ratio of the
+port's time against one million units (under 8, where linear is 4) and to three seconds, and held to
+the reference on a copy of 5,000 units (never larger: several shapes cost the reference the square
+of the size).
+
+**Planted faults**, each a slip this port could make, one at a time in a scratch copy, each built
+into a binary of its own and run through the Rust tests, the test file, and a short run of each
+sweep (the grammar whole, the enumeration within 2,000,000 texts a list, 50,000 random texts a
+language and function, nine of the projects). The Rust column is the second pass, after a case was
+added for each fault the first pass left to the other checks; the test-file column counts failing
+tests of seven:
+
+| Fault | Rust | Test file | Grammar | Enumeration | Random | Projects |
+|---|---|---|---|---|---|---|
+| the lookbehind dropped | 1 | 3 | 432 | 14 | 28 | 12 |
+| `type` read as a modifier before `from` (the tail's negative lookahead dropped) | 1 | 3 | 936 | 123 | 7 | 0 |
+| a string name split at its comma | 1 | 3 | 1,226,752 | 22,458 | 0 | 0 |
+| `ID_Continue` from Rust's own `is_alphanumeric` outside ASCII | 1 | 1 | 0 | 0 | 3 | 0 |
+| the wildcard and the named re-exports in one pass | 1 | 1 | 6,291,456 | 0 | 0 | 158 |
+| an alias's two names swapped | 2 | 4 | 4,907,008 | 6,180 | 0 | 4,724 |
+| a continuation `\` before CRLF in a Python list not joined | 1 | 1 | 0 | 20 | 1 | 0 |
+| Go's assumed name from the first path element, not the one before `vN` | 1 | 3 | 79,951 | 0 | 0 | 67 |
+| the namespace never giving back its `from` (`nsfrom`) | 1 | 1 | 125,952 | 0 | 0 | 0 |
+| the next-quote memo answering a place before where it looked | 1 | 0 | 0 | 0 | 0 | 0 |
+| Java's `$` before `\n` only | 1 | 2 | 0 | 1,118 | 283 | 0 |
+| Go's import names looked up by a pass over a list (the fault the growth run found, put back) | 0 | 1 (the time at four million units against one million: 151 ms, then 2,370) | 0 | 0 | 0 | 0 |
+
+The last row changes no answer, only the time; the growth run and the test file's ratio check refuse it (the ratio check was added for it: the first run of that fault, with a bound of three seconds alone, passed). The memo's fault changes no answer of the reference's call order (every pass asks from places in
+order), so only the Rust test, which asks in any order, sees it. The first pass found the grammar
+blind to the order of the two re-export passes (no statement held both kinds); the grammar now has
+two-statement forms.
+
+## Rust scopes
+
+`src/resolution/rust-scopes.ts` reads a Rust file's text into its scopes: the functions with a body
+(their generics, `where` clause and parameter span), the `impl` and `trait` blocks, the brackets
+and braces, and, on the first lookup, every name the file binds (parameters, closures, `let`,
+`if let` / `while let` / `let … else`, `for`, match arms), each with where it is visible and what
+the source writes of its type, value, pattern or callee. The name matcher's Rust rules ask it of
+every Rust reference that has a receiver or a local name. It is ported whole in
+`resolve/rust_scopes.rs`, with everything it reaches. It has no import, no context and no memo of
+its own; nothing is routed: a later port (Rust's name matching) calls it from Rust.
+
+| Reference | Port | Answer |
+|---|---|---|
+| `blankRustCode(src)` | `rust_scopes::blank_rust_code(&units)` | the blanked units, the same length |
+| `readRustScopes(source)` | `rust_scopes::read_rust_scopes(&units)` | a `RustScopes`: `code`, `line_starts`, `fns`, `impls`, `close` (`.get(at)`, and `.pairs` in the `Map`'s order), `events`, `open_after`; the bindings are read on the first lookup (`scopes.bindings()`) |
+| `rustInnerBlockAt(scopes, offset)` | `rust_inner_block_at(&scopes, offset)` | `Option<(open, close)>` (`None`: `null`) |
+| `rustImplAt(scopes, offset)` | `rust_impl_at(&scopes, offset)` | the block's place in `scopes.impls` (`None`: `undefined`) |
+| `rustFnAt(scopes, offset)` | `rust_fn_at(&scopes, offset)` | the function's place in `scopes.fns` |
+| `rustBindingAt(scopes, name, offset)` | `rust_binding_at(&scopes, name, offset)` | `Option<Option<(place, ambiguous)>>`: the binding's place in its name's list (`scopes.bindings().unwrap().get(name)`); the inner `None` is `undefined`, the outer `None` not exact |
+| `rustBindsNameAt(scopes, name, offset)` | `rust_binds_name_at(&scopes, name, offset)` | `Option<bool>` (`None`: not exact) |
+| `splitRustTopLevel(text, sep)` | `split_rust_top_level(&text, &sep)` | the trimmed parts as spans of `text` |
+| `rustBoundsOf(name, items)` | `rust_bounds_of(&name, &[(generics, where)])` | `Option<Vec<Vec<u16>>>` (`None`: `undefined`) |
+
+Every offset is a UTF-16 unit and every offset argument an `f64`, read as the reference compares a
+number (NaN, a fraction and the infinities included). A string of an answer is a `RustStr`, a piece
+of the blanked text: `Code(start, end)` (a slice, trimmed where the reference trims) or
+`Collapsed(start, end)` (a closure's receiver, `replace(/\s+/g, ' ').trim()` of the slice), read with
+`scopes.text(&s)`. So an answer copies no text, a lone surrogate needs no deferral, and the pieces
+the reference shares between bindings (a `for`'s scrutinee, a run of overlapping `let`s' values) cost
+nothing per binding. A name, a pattern's path and field, and a closure's method are ASCII by their
+patterns and are `String`s; a binding's `site` and `callee` are `Rc`s (the reference shares one
+object between the names of one sub-pattern, or the bindings of one closure; the port shares at least
+that much, and a site recorded by a pattern walk with every walk that reads the record: which
+bindings share one is not part of the answer, and no reader compares them). A binding's
+absent field is the reference's `undefined` (its object may still hold the key: JSON and every
+reader of the name matcher see the same).
+
+### The patterns
+
+None goes through the regex layer; each is written by hand beside its source, and each function's
+comment says why it is the specification's reading. They run once per unit (`/[/"']/g`,
+`/[()[\]{}]/g`, `/[{}]/g`, `/\s/`, `/[A-Za-z_]/`, `IDENT_CHAR`, `/[\uD800-\uDBFF]/`), once per
+keyword (`/\bfn\b/g`, `/\b(impl|trait)\b/g`, `/\blet\b/g`, `/\bfor\b/g`, `/\bmatch\b/g`, the windows
+`/\b(?:unsafe|default)$/`, `/(?:\bif|\bwhile|&&)\s*$/`, `/([A-Za-z_]\w*)$/`, `/\}\s*$/`), or once per
+name or bound (`IDENT_AT`, the three name patterns `/^\s*(?:ref\s+)?(?:mut\s+)?([A-Za-z_]\w*)\s*$/`
+and its two shorter forms, `/^\w+$/`, `/^[a-z_][A-Za-z0-9_]*$/`, `/^[a-z_]\w*$/`, `/\s+/g`,
+`/[^\n]/g`, `/^for\s*<[^>]*>\s*/`, `/^([A-Za-z_]\w*)\s*(?::([\s\S]*?))?(?:=[\s\S]*)?$/`,
+`/^([A-Za-z_]\w*)\s*:([\s\S]*)$/`), where a general engine would cost more than the test. None is
+built at run time. The inventory lists 34 literals in the module, every one translated (tier 1); the
+port runs none of them through the layer, so nothing of it reads the V8 profile. Each is exact by
+one of two arguments: a run (of white space, of word units, of `[^>]`)
+followed by a unit the run cannot hold, so only the whole run can match; or the few real choices
+(the name patterns' optional `ref` and `mut` groups, the bound's optional `:` group and its lazy
+text up to the first `=`, a window's leftmost start) tried in the engine's order. None reads Unicode
+data: `\s` and `trim()` are the fixed set of JavaScript's white space (`jstext::is_space`), `\w`, `\b`
+and the letters are ASCII (no `u` flag), `isIdentChar` takes every unit above 127. So nothing here
+depends on the Unicode or the V8 version, and none of it answers "not exact" for either.
+
+### Not exact
+
+`walkPattern` recurses once per nested tuple, slice, tuple-struct or struct pattern, and the
+reference throws `RangeError` past V8's stack: measured on Node 22.22.0, from the top of the main
+thread's stack, at 1,785 levels of tuples, 1,784 of slices and 1,954 of tuple-struct patterns; with
+the stack cut to 200 KB, at 391. The port reads a file's bindings only while no pattern is nested
+deeper than 256 (`MAX_PATTERN_DEPTH`); past it the lookups answer `None` (not exact) and the caller
+defers. Real code nests a few levels. Nothing else answers "not exact".
+
+### Quirks kept
+
+The module's comment lists them. In short: `blankRustCode` ends a string at an unescaped `"` (an
+escape skips the next unit, a `\n` too), opens a raw string at an `r` (after `b` or `c` too) that ends
+no longer name and closes it at the first `"` followed by as many `#`s, takes `'\…'` as a character
+only when its `'` is within 12 units, `'x'` for any unit but `\n` and a lead surrogate with its trail,
+and nests block comments; keywords are found with ASCII `\b` (`éfn` is a `fn`) while `wordAt` and
+`isIdentChar` count every unit above 127 (U+00A0 and U+2028 among them) as an identifier's;
+`angleClose` stops at `;`, `{`, `}`; `->` and `=>` close no `<` except in `closureCallee`'s
+turbofish, which counts every `>`; `walkTop`'s `<` depth never goes below zero and a group unclosed
+before the walk's end ends it; a function's body is the first top-level `{` before any `;` or `}`,
+its `where` the first whole word on the way; `impl` is an item only after `{`, `}`, `;`, `]`, the
+start, or `unsafe` / `default` in the 8 units before it, `trait` always (with a name), and an `impl`'s
+generics are followed by no skipped space; the windows (`9move |x|` opens a closure; `if`, `while`
+with `\b` from the window's start and `&&` in the 16 units before `let`; `}` in the 64 units before
+`else`); every `[a-z_]` name of a pattern's span not in `PATTERN_WORDS` is bound (`let let let x = 1`
+binds `let` three times, the second `let` twice, and `x` three times); a destructuring `let` passes its value as the scrutinee; a
+`let` keeps `init` only when it writes no type; a closure's parameter list is looked for within
+2,000 units, its callee within 4,000; `rustBoundsOf` reads `T::A: B` in a `where` as `T` bounded by
+`:A: B`.
+
+### Where the reference reads more than the text
+
+The port gives the same answers and is linear in the text (the growth table below measures both):
+
+- **The walks to the end.** `angleClose` (every `fn`, `impl` and `trait` generics and every
+  turbofish of a pattern's path), the search for a body and `where` of every `fn` and `impl`, and
+  every `walkTop` to the end of the text in `readRustBindings` (a `let`'s pattern, type, value and
+  statement, a condition's value and block, a `for`'s `in` and block, a `match`'s block) and
+  `expressionEnd` scan as the reference does until the scans of one walk have read twice the text,
+  then answer from a table of the first stop from each position, built by one backward pass. The
+  walk that counts `<` (a `let`'s type) reads the depth through, for each position, the first later
+  point of its path where the count falls below it (`build_angle_walk`).
+- **The backward matches.** `chainStart`'s `)` and `]` and `closureCallee`'s turbofish `>`: the
+  same, with a table from one forward pass of a stack.
+- **`chainStart`** is kept per position it steps through (its answer from a step depends on the
+  position alone), so a chain of calls with a closure each is read back once; `closureCallee`'s
+  receiver and method are kept per argument list, its count of commas carried on from the last
+  closure of the list, and its search for the bracket a closure stands in (4,000 units back) is one
+  forward pass of a stack as the closures come.
+- **`indexOf('{')`** after a closure's `->` goes on from where it last looked.
+- **The trims** of slices that share an end (a run of `let`s with no `;` between them) are kept by
+  position.
+- **The patterns.** The walk at the top of a pattern goes on from each place the same way, whatever
+  it started from, so the walks that end at one offset are recorded together: a later walk that
+  reaches a place an earlier one stood at binds what that one bound from there (a run of `let`s,
+  `for`s or conditions whose patterns all end at one `=` or `in`, `let élet élet … x = 1`, is walked
+  once, not once per `let`). A `match` body's arms are read once for a run of `match`es before it.
+- **The lookups.** `rustFnAt`, `rustImplAt` and `rustBindingAt` read every function, block or
+  binding of the name per query. The port answers an integer offset from a step function built once
+  (sorted ends, a heap: the greatest key, the first on a tie), `rustBindsNameAt` from a set, the
+  ambiguity from a count per scope. A fraction is answered as its floor for a binding (`[from, to)`
+  over integers holds of `x` exactly when it holds of `⌊x⌋`) and by the reference's loop for a
+  function or a block.
+
+Where the answer itself grows faster than the text, so does the port: a run of `let`s with no `=` or
+`;` between them binds every later `let` once per earlier one, and a run of `match`es before one
+body binds its arms' names once per `match`. One bound stays as the reference has it: a closure's parameter list
+is looked for up to 2,000 units on from each `|` that may open one (`=|<` repeated reads 2,000 units
+a `|`, linear with that constant).
+
+### What a later port calls
+
+The name matcher's Rust rules (name-matcher.ts) call `readRustScopes` once per file text they read
+(`rustScopesOf`), `blankRustCode` on file texts, and the queries with offsets made from
+`lineStarts` and a node's column. A port of those rules reads the file through `ctx.read_file`,
+calls `read_rust_scopes(&text)` once and keeps the `RustScopes` as the reference keeps its own
+(`RUST_SCOPES`: per context object, by file, the last 64 files used, `null` for a file with no
+text), so that the bindings are read once per file as they are there, and then:
+
+- `rust_binding_at(&scopes, name, offset as f64)`: on `None` defer the reference (not exact); on
+  `Some(Some((k, ambiguous)))` the binding is `&scopes.bindings().unwrap().get(name).unwrap()[k]`;
+- `rust_binds_name_at`, `rust_fn_at`, `rust_impl_at`, `rust_inner_block_at` likewise, the place in
+  `scopes.fns` / `scopes.impls` standing for the reference's object;
+- a binding's `ty`, `init`, `scrutinee`, `callee.receiver` and a block's `generics` / `where_` as
+  units through `scopes.text(&s)` (a `Collapsed` receiver is built at that call);
+- `split_rust_top_level(&text, &[b',' as u16])` and `rust_bounds_of(&name, &items)` on any units, an
+  item's generics and `where` taken from a `RustFn` or `RustImplBlock` through `scopes.text`.
+
+The reference compares identities in one place: `rustBindingAt`'s ambiguity (`b !== best`), which
+the port answers by places in the list. At each of the name matcher's calls the objects it gets back
+are read by their fields (`kind`, `generics`, `type`, `site`, …), never compared with one another.
+
+### How it was proven
+
+`scripts/resolve-rust-scopes-proof.mjs` (with `resolve-rust-scopes-lib.mjs`) reads each text with
+both and asks both the same queries: `debugResolveLookup('rustScopes', …)` answers the scopes and the
+bindings as the reference's `JSON.stringify` writes them (`close` and the bindings `Map` as their
+entries), a block as `[open, close]`, an `impl` or a function as its place in the scopes' list, a
+binding as its place in its name's list with its ambiguity, `rustBindsNameAt` as 1 or 0, or `null`
+for not exact; the script writes the reference's answer the same way and compares the two as text.
+Every text is answered by the port three ways and each held to the reference: its own choice of walk,
+the walks' tables always (`tables:always:`), and the reference's own procedure for every walk, search,
+chain, count and trim, nothing kept (`tables:never:`). The module's patterns hold no lookahead, so
+V8 answers them one way in both of its regexp engines and the reference runs in the script's process.
+Node 22.22.0 (V8 12.4, Unicode 16.0), macOS, one-core sweeps beside other jobs.
+
+| Run | Texts | Queries | Bound a name | Not exact | Differences |
+|---|---|---|---|---|---|
+| Real files (`projects`) | 107,456 | 1,483,511,950 | 79,654 | 0 | 0 |
+| Real files, every bound name at every token (`projects --every-name`) | 13,432 | 1,901,835,825 | 10,984 | 0 | 0 |
+| Every text of up to N tokens (`enumerate`) | 23,457,335 | 1,643,252,747 | 4,025,242 | 0 | 0 |
+| The scope grammar (`grammar`) | 2,086,243 | 469,296,510 | 1,169,102 | 0 | 0 |
+| Random texts, two seeds (`random`) | 2,000,000 | 1,161,041,152 | 852,520 | 0 | 0 |
+| `blankRustCode`, `splitRustTopLevel`, `rustBoundsOf` (`leaves`) | 3,000,000 calls | – | – | – | 0 |
+
+- **Real files**: every `.rs` file of 28 shallow clones (13,432 files): the standard library's
+  crates (`rust-lang/rust`'s `library/`), rust-analyzer (compiler-sized), Tokio, async-std and smol
+  (async runtimes), axum, actix-web and hyper (web), nom and chumsky (parser combinators, deep
+  generics and closures), syn, serde and clap (macro-heavy), embedded-hal, heapless, hashbrown and
+  embassy (`no_std`), Bevy's crates and wgpu (workspaces of many crates), ripgrep, rayon, rand,
+  crossbeam, regex, alacritty, futures-rs and itertools. Each as written, with CRLF line ends, and six
+  damaged copies (cut at a random unit, a brace dropped, a quote dropped, `/*` inserted, `r#"`
+  inserted, the halves swapped); every lookup at every offset that starts a token and at every
+  seventh other offset (every 23rd in a damaged copy), at -1, the end and past it, a fraction past a
+  fifth of them and NaN; `rustBindingAt` and `rustBindsNameAt` for every bound name at each of its
+  bindings' edges (`from - 1`, `from`, `to - 1`, `to`, `at - 1`, `at`, `at + 1`, a fraction), for the
+  name each token writes when it is bound, and for 64 names and offsets drawn at random. Then each
+  file as written again, with every name it binds asked at every token start (`--every-name`, the
+  port's own choice of walk; at most 500,000 pairs a file, the token starts spread evenly past it).
+- **Enumeration**: every text of up to N tokens of an alphabet, side by side and one space apart,
+  every lookup at every offset for every bound name: the scope vocabulary (52 tokens: the keywords
+  `fn` `impl` `let` `mut` `for` `in` `if` `match` `while` `loop` `move` `async` `unsafe` `where`
+  `dyn` `trait` `else`, the punctuation `<` `>` `(` `)` `{` `}` `[` `]` `|` `||` `=>` `->` `::` `:` `;`
+  `,` `=` `&` `.` `?` `@`, `'a`, `r#"`, `"#`, `"`, `'c'`, `//`, `/*`, `*/`, a line end, `x`, `T`,
+  `Some`, `é`, `r#type`) to 4 tokens side by side (7,454,980) and 3 a space apart (143,364); the
+  binding forms (18 tokens) to 5 both ways (2,000,718 each); items (17) to 5 a space apart
+  (1,508,597); closures (16) to 5 (1,118,480); `blankRustCode`'s lexical units (13: both quotes, `\`,
+  `r`, `#`, `b`, `/`, `*`, a letter, `\n`, `\r`, an astral character, `x`) to 6 (5,229,042);
+  and the binding forms inside a function's body (`fn f(a: u8) { … }`, where a `let` has a block to
+  be in) to 5 both ways (2,000,718 each; every one binds the parameter `a`, which the count of texts
+  that bound a name includes).
+- **Grammar**: sixteen templates of functions with generics and `where` clauses, `impl` and `trait`
+  blocks, every `let` form, `if let` / `while let` chains, `let … else`, `for` with a tuple and with
+  `for<'a>`, a `match` with alternatives, a struct pattern and a guard, closures as arguments with a
+  turbofish, `?` and `->`, each gap as nothing, a space or a line end (at most 200,000 texts a
+  template, spread evenly), every lookup at every offset for every bound name.
+- **Random**: up to 60 tokens of the vocabulary, pieces of the binding forms (a function head, every
+  `let` form, a condition, `for`, a `match` arm, a closure handed to `map`, `fold` and a turbofish,
+  `@`), spaces, and units a scanner might mistake (U+00A0, U+2028, U+2029, U+FEFF, U+3000, NUL, a
+  lone lead and trail surrogate, an astral character, `\r\n`, `\r`, a tab, `é`, U+0085); every
+  lookup at every offset, every bound name at every offset of a text under 120 units and at the
+  edges, its tokens and 16 random places otherwise.
+- **`blankRustCode`, `splitRustTopLevel`, `rustBoundsOf`** (`leaves`): random texts of each one's
+  vocabulary (separators of none, one and two units; names that are and are not declared, `é`, '').
+
+`__tests__/kernel-resolve-rust-scopes.test.ts`: every input the reference's own tests hand the
+module, captured from the 58 test files that reach it through the name matcher
+(`fixtures/kernel-resolve/rust-scopes-cases.json`: 548 texts, with every query the tests asked of
+the 132 they looked into, 101 `splitRustTopLevel` and 139 `rustBoundsOf` calls), as written and
+with CRLF, each text also with every edge query; every quirk above; the enumeration at 3 and 4
+tokens; the grammar and 2,000 random texts; this repository's Rust fixtures with their damaged
+copies; the not-exact cases (200 levels exact, 300 not exact where the reference answers, 50,000
+where it throws); and fifteen shapes of four million units where the reference reads more than the
+text, each held to the reference on a copy of 5,000 units, and the port read at 15,625, 62,500,
+250,000, one million and four million units: each step below ten times the last (linear is four,
+the square sixteen; a time under 5 ms counts as 5), so a port gone quadratic fails in seconds instead
+of hanging the run; four million units in fifteen seconds (about one on a Mac); 10,000 lookups in
+200 ms. One measurement can be slowed by a loaded machine, so a step or a bound found over its limit
+has that size and the one before it measured twice more and is judged by the least of each: a pause
+inside one call is not refused, a quadratic port still is.
+
+**Growth** (`resolve-rust-scopes-proof.mjs growth`: `readRustScopes` with its bindings and the
+lookups' indexes read, then 2,000 lookups of each kind, at 0.3, 1.2 and 3.9 MB; medians of three
+interleaved; the port inside the kernel; one-core sweep beside other jobs, not under the heavy lock,
+so the ratios are the measurement; linear is 13 from 0.3 to 3.9 MB). The first eight shapes are
+the ones the task named (many small functions, one enormous function, deeply nested blocks, closures
+in closures, unclosed braces, unclosed block comments, unclosed raw strings, one long line), the
+rest the shapes on which the reference reads more than the text. The reference is skipped at a size
+where its last time grown with the square of the size would pass 20 seconds (probes at 9.4 and 18.8
+KB count as the last).
+
+| Shape | Reference: read (lookups), ms at 0.3 / 1.2 / 3.9 MB | Port: read (lookups) | Port 3.9 / 0.3 |
+|---|---|---|---|
+| smallFns | 33.9 (36.4) / 67.4 (177.7) / 272.3 (659.6) | 12.5 (0.50) / 51.1 (0.93) / 163.7 (1.77) | 13.1 |
+| oneFn | 19.8 (28.0) / 89.8 (190.8) / 257.0 (696.1) | 9.9 (0.21) / 48.1 (0.41) / 186.8 (0.81) | 18.9 |
+| nestedBlocks | 8.0 (68.6) / 41.0 (320.2) / 116.1 (861.5) | 6.6 (0.35) / 32.4 (0.65) / 111.9 (1.01) | 17.0 |
+| closuresInClosures | 27.6 (0.1) / 122.5 (0.1) / 455.0 (0.1) | 16.7 (0.06) / 90.0 (0.07) / 302.6 (0.06) | 18.1 |
+| unclosedBraces | 18.0 (86.8) / 99.3 (605.9) / 353.1 (2,037.8) | 19.0 (0.50) / 69.6 (1.06) / 276.8 (1.81) | 14.6 |
+| unclosedComments | 2.6 (0.1) / 8.1 (0.1) / 23.7 (0.1) | 2.2 (0.03) / 9.4 (0.03) / 29.8 (0.05) | 13.5 |
+| unclosedRawStrings | 6.2 (0.1) / 21.6 (0.1) / 56.8 (0.1) | 3.5 (0.03) / 14.4 (0.05) / 38.6 (0.03) | 11.0 |
+| longLine | 16.3 (46.7) / 69.2 (212.4) / 275.6 (676.4) | 9.2 (0.55) / 46.4 (0.95) / 157.2 (1.64) | 17.0 |
+| openGenerics (`fn a< ` repeated) | skipped | 4.1 (0.03) / 18.1 (0.03) / 64.7 (0.04) | 15.8 |
+| bodilessFns (`fn a() ` repeated, one `{}`) | skipped | 9.1 (0.38) / 40.6 (0.39) / 141.4 (0.62) | 15.5 |
+| openLetTypes (`let a: Vec< ` repeated) | skipped | 5.5 (0.03) / 22.5 (0.03) / 80.8 (0.05) | 14.8 |
+| closureChain (`.f(\|a\| a)` repeated) | skipped | 28.6 (0.28) / 130.5 (0.36) / 443.5 (0.61) | 15.5 |
+| matchRun (`match a + ` repeated, one `{}`) | skipped | 7.4 (0.03) / 32.0 (0.03) / 99.5 (0.03) | 13.5 |
+| forRun (`for x in ` repeated, one `{}`) | skipped | 26.2 (0.08) / 129.1 (0.11) / 484.0 (0.13) | 18.5 |
+| arrowClosures (`= \|x\| -> T ` repeated) | 557.0 (179.9) / 3,694.1 (742.7) / skipped | 11.6 (0.20) / 46.6 (0.40) / 154.8 (0.59) | 13.3 |
+| letRun (`let x = a ` repeated) | skipped | 12.8 (0.07) / 53.7 (0.07) / 187.0 (0.10) | 14.6 |
+| ifLetRun (`if let x = a ` repeated, one `{}`) | skipped | 18.6 (0.07) / 85.9 (0.09) / 320.1 (0.11) | 17.2 |
+| turbofishCalls (`a>(\|x\| x) ` repeated) | 10,330.3 (78.2) / skipped | 13.3 (0.24) / 64.4 (0.37) / 207.8 (0.52) | 15.7 |
+| closureArgs (`\|a\| a, ` repeated in one call) | 623.3 (135.0) / 2,581.6 (535.8) / skipped | 12.1 (0.28) / 53.7 (0.45) / 183.3 (0.57) | 15.1 |
+| expressionClosures (`= \|x\| x ` repeated) | skipped | 16.1 (0.23) / 71.8 (0.36) / 242.2 (0.57) | 15.0 |
+| patternRun (`let` then `élet ` repeated, ` x = 1`) | skipped | 49.3 (0.09) / 241.7 (0.10) / 871.5 (0.11) | 17.7 |
+| matchArms (`match a + ` repeated, then `{ _ => 0, … }`) | skipped | 10.3 (0.03) / 54.4 (0.03) / 201.6 (0.04) | 19.5 |
+
+The port is linear on all 22 shapes (3.9 MB costs 11.0 to 19.5 times 0.3 MB), and a lookup costs
+the same at every size (10,000 lookups in 0.03 to 1.8 ms; the lookups' indexes are built in the
+read). The reference is not linear:
+
+- **Its lookups** read every function, block or binding of the name each time: 10,000 cost 36 ms at
+  0.3 MB and 660 at 3.9 MB on many small functions, 87 and 2,038 on unclosed braces (every shape
+  with many functions or bindings).
+- **Its reads**, on the thirteen shapes it is skipped at or past 0.3 MB, from the probes (ms at 9.4 /
+  18.8 KB, read and lookups): openGenerics 37.5 / 134.1, bodilessFns 61.9 / 160.0, openLetTypes 25.9
+  / 84.2, closureChain 106.0 / 393.9, matchRun 55.3 / 216.3, forRun 63.2 / 247.6, letRun 75.4 /
+  264.1, ifLetRun 44.5 / 154.7, expressionClosures 44.8 / 143.4, patternRun 428.4 / 1,622.9,
+  matchArms 105.9 / 285.2 (twice the text, three to four times the time); turbofishCalls 33.1 / 68.6
+  and then 10,330 at 0.3 MB; arrowClosures 557 at 0.3 MB and 3,694 at 1.2 MB.
+- closureArgs is linear in the reference, with a constant of up to 4,000 units a closure (its search
+  for the call a closure stands in): 623 ms at 0.3 MB.
+
+**Speed** (reported, not a gate; `resolve-rust-scopes-proof.mjs speed`, medians of five, the same
+conditions): every file read and its bindings read, then `rustFnAt` at every token start and
+`rustBindingAt` at every token that writes a bound name and at every binding's edges.
+
+| Project | Files | Lookups | Reference | Port inside the kernel | Through the debug entry |
+|---|---|---|---|---|---|
+| The standard library's crates | 2,098 | 14,253,057 | 46,211 ms | 2,624 ms | 3,394 ms |
+| rust-analyzer | 1,520 | 5,249,728 | 2,065 ms | 1,096 ms | 1,278 ms |
+
+The reference's time on the standard library is its lookups: each reads every function of a file
+or every binding of a name, and the library has files of thousands of functions.
+
+**Planted faults**, each a slip this port could make, one at a time in a scratch copy, each built
+into a binary of its own and run through the module's Rust tests, the test file, and a short run of
+each sweep (100,000 random texts, the grammar at 3,000 texts a template, the enumeration at 3 tokens,
+30,000 calls of the three leaves, Tokio, nom, syn and chumsky); the columns count failing tests (of
+12 Rust tests and 7 in the test file) and differences (a text counts once for each of the port's
+three ways that differs):
+
+| Fault | Rust | Test file | Random | Grammar | Enumeration | Leaves | Projects |
+|---|---|---|---|---|---|---|---|
+| a nested block's end off by one (`blockAt` answers the closer + 1) | 3 | 7 | 66,921 | 87,624 | 33,675 | 0 | 23,073 |
+| a closure's parameter bound past its closure (its scope one unit longer) | 1 | 5 | 112,335 | 45,000 | 309 | 0 | 7,998 |
+| a shadowed binding answered by the outer one (the least `at` wins) | 2 | 5 | 13,305 | 0 | 0 | 0 | 10,521 |
+| a bound split at a comma inside `<…>` (`splitRustTopLevel` not counting `<`) | 1 | 2 | 0 | 0 | 0 | 925 | 0 |
+| a raw string's hashes miscounted (one more than written) | 1 | 4 | 5,955 | 0 | 840 | 294 | 618 |
+| a lifetime read as a character (`'a` blanked when an identifier unit follows) | 1 | 5 | 41,262 | 2,187 | 43,776 | 3,110 | 10,251 |
+| a block comment not nested | 1 * | 3 | 915 | 0 | 0 | 29 | 78 |
+| an `impl`'s generics read with their brackets | 1 | 4 | 987 | 14,994 | 0 | 0 | 6,462 |
+| an offset counted in bytes (the line starts as UTF-8 offsets) | 0, then 1 | 3 | 58,746 | 0 | 1,011 | 0 | 33 |
+| a match arm's binding leaking to the next arm (its scope to the match's end) | 1 | 3 | 24 | 2,997 | 0 | 0 | 7,272 |
+| the `<` walk's table back at depth 0 one level early | 1 | 0, then 1 | 1 | 0 | 0 | 0 | 0 |
+| a binding's scope read as closed (`offset <= to`) in the index | 0, then 1 | 7 | 125,499 | 73,971 | 37,317 | 0 | 20,628 |
+| the closure's bracket search seeing a `;` of the level around it | 2 | 3 | 406 | 0 | 0 | 0 | 2,954 |
+| a receiver chain's kept start set to the step's place, not the start it hands on | 0, then 1 | 1 | 538 | 0 | 0 | 0 | 448 |
+| the pattern walks not kept (time only: a run of `let`s walked once per `let`) | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+
+"0, then 1": the first pass found the check missing, and the second pass, after a case was added
+for it, refused the fault: the Rust tests now hold the line starts of a text with `é` and an astral
+character, the end of a binding's scope, and receivers that start at a bracket or end in `?`; the
+test file holds nested generics in a `let`'s type, which reach the `<` walk's table (the sweeps
+refused that fault once, in 100,000 random texts, and the projects never: its shape is rare). (*)
+the first pass's Rust run was cut by its time limit while it waited for a build slot; the second
+run refused it. The last fault changes no answer: the test file refuses it in its growth steps, the
+whole file in 12.7 s (patternRun read in 49.6, 45.5, 44.7 ms at 15,625 units and 697.5, 733.0,
+675.3 ms at 62,500: the step measured three times, the least of each fifteen times the other), and
+before those steps started small, the first pass's run of the test file hung past half an hour on
+four million units. With one measurement slowed instead (a scratch copy of the test adding 400 ms
+to forRun's first read at 250,000 units, as a pause inside that call would), the step is measured
+again (37.2 ms read as 437.2, then 23.4 and 27.8) and passes.

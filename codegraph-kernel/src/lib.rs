@@ -41,6 +41,20 @@ mod ids;
 mod go;
 mod java;
 mod jstext;
+// The interface the resolution ports will use; until they land, only the
+// tests and the debug entries call most of it.
+#[allow(dead_code)]
+#[macro_use]
+mod jsre;
+#[allow(dead_code)]
+mod jsstring;
+mod jsunicode_tables;
+mod jsunicode;
+// Node's `path` and `JSON.parse` on UTF-16 units (resolveImportPath, RES-3).
+mod jsjson;
+// Every function of both flavours, for the ports that follow; not all are called yet.
+#[allow(dead_code)]
+mod jspath;
 mod kotlin;
 mod langs;
 mod lua;
@@ -48,6 +62,7 @@ mod panic_guard;
 mod parse_budget;
 mod php;
 mod preparse;
+mod resolve;
 mod rlang;
 mod ruby;
 mod rustlang;
@@ -145,6 +160,18 @@ pub struct ContractInfo {
     /// result. `extract_file` mints none. Absent on a binary built before
     /// this, for which the route runs the TypeScript pass as before.
     pub cpp_macro_methods: Vec<String>,
+    /// The resolution functions this binary answers (`resolve::RESOLVE`), by
+    /// the TypeScript reference's name, in the order `resolve_run` numbers
+    /// them. Absent on a binary built before resolution, for which the route
+    /// runs every reference function itself.
+    pub resolve: Vec<String>,
+    /// The members of `ResolutionContext` in the order the kernel numbers
+    /// them in its callbacks (`resolve::context::MEMBERS`): the route checks
+    /// them equal to its own table and routes nothing when they differ.
+    pub resolve_members: Vec<String>,
+    /// The TypeScript functions not ported yet that a ported one calls
+    /// (`resolve::context::HELPERS`), numbered from `HELPER_BASE` in the callbacks.
+    pub resolve_helpers: Vec<String>,
 }
 
 /// Grammar identity for the grammar-source-parity gate: the wasm grammar and
@@ -172,6 +199,9 @@ pub fn contract_info() -> ContractInfo {
         pre_parse: preparse::PRE_PARSE.iter().map(|s| s.to_string()).collect(),
         common_js_requires: commonjs::COMMON_JS.iter().map(|s| s.to_string()).collect(),
         cpp_macro_methods: vec!["cpp".to_string()],
+        resolve: resolve::RESOLVE.iter().map(|s| s.to_string()).collect(),
+        resolve_members: resolve::context::MEMBERS.iter().map(|s| s.to_string()).collect(),
+        resolve_helpers: resolve::context::HELPERS.iter().map(|s| s.to_string()).collect(),
     }
 }
 
@@ -807,6 +837,619 @@ pub fn debug_error_tree_policy(language: String) -> String {
         tree::Policy::All => "all",
     }
     .to_string()
+}
+
+/// A new session or view id, unique in the process (`resolve::js_context::new_id`).
+#[napi]
+pub fn resolve_new_id() -> u32 {
+    resolve::js_context::new_id()
+}
+
+/// Hand over the reference the next `resolve_run` calls of a session are for
+/// (`resolveOne`'s, or the one a routed function was called with): once per
+/// reference, not per function. `session` is an id `resolve_new_id` gave.
+/// Returns the hand-over's serial, which each `resolve_run` names; the
+/// reference stays the session's current one until the next `resolve_begin`.
+#[napi]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_begin(
+    session: u32,
+    from_node_id: String,
+    reference_name: String,
+    reference_kind: String,
+    line: f64,
+    column: f64,
+    file_path: String,
+    language: String,
+    candidates: Option<Vec<String>>,
+    row_id: Option<f64>,
+    name_tail: Option<String>,
+) -> u32 {
+    let r = resolve::outcome::Ref {
+        from_node_id,
+        reference_name,
+        reference_kind,
+        line,
+        column,
+        file_path,
+        language,
+        candidates,
+        row_id,
+        name_tail,
+    };
+    resolve::js_context::with_session(session, |s| {
+        let serial = s.current.as_ref().map_or(1, |c| c.0.wrapping_add(1));
+        s.current = Some((serial, std::rc::Rc::new(r)));
+        serial
+    })
+}
+
+/// Run the ported function `RESOLVE[id]` for the session's current reference,
+/// the hand-over `serial` (else a defer: the session's reference is another's,
+/// or the thread no longer holds it), reading the graph through `host` (the
+/// route's callback into the context the reference would read: `view` is the
+/// id of that context object, `text_view` the id its text members are kept
+/// under, `presence` the bit set of the members it has). `keeps`: whether the
+/// session keeps answers (a resolver's) or is answered by callbacks alone.
+/// `epoch` and `generation` are the resolver's: an answer the kernel kept is
+/// never used past either (see `resolve::js_context`). The answer is the
+/// record of `resolve::outcome`; a defer when the kernel cannot answer
+/// exactly. A panic is an error.
+#[napi]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_run(
+    env: Env,
+    session: u32,
+    serial: u32,
+    keeps: bool,
+    view: u32,
+    text_view: u32,
+    epoch: u32,
+    generation: u32,
+    presence: f64,
+    id: u32,
+    host: resolve::js_context::HostFn<'_>,
+) -> Result<Buffer> {
+    if keeps {
+        resolve::js_context::enter(session, epoch, generation);
+    }
+    let current = resolve::js_context::with_session(session, |s| s.current.as_ref().filter(|c| c.0 == serial).map(|c| c.1.clone()));
+    let Some(current) = current else {
+        return Ok(resolve::outcome::encode(&resolve::outcome::Outcome::Defer("the session holds no such hand-over".into()), &[]).into());
+    };
+    let ctx = resolve::js_context::JsContext::new(&env, &host, session, keeps, view, text_view, presence as u64, current.clone());
+    let outcome = resolve::guarded_run(id, &current, &ctx).map_err(Error::from_reason)?;
+    let outcome = match ctx.deferred() {
+        Some(why) => resolve::outcome::Outcome::Defer(why),
+        None => outcome,
+    };
+    let mut record = resolve::outcome::encode(&outcome, &[]);
+    // The effects a port returned (a ported caller of resolveImportPath's
+    // `noteModuleConfigFile`), after the writes, only when there are some: a
+    // u32 count, each a member's index (u8) and its argument (u32 + UTF-8).
+    let effects = ctx.effects.borrow();
+    if !effects.is_empty() && !matches!(outcome, resolve::outcome::Outcome::Defer(_)) {
+        record.extend_from_slice(&(effects.len() as u32).to_le_bytes());
+        for (m, arg) in effects.iter() {
+            record.push(*m as u8);
+            record.extend_from_slice(&(arg.len() as u32).to_le_bytes());
+            record.extend_from_slice(arg.as_bytes());
+        }
+    }
+    Ok(record.into())
+}
+
+/// Run the string-form function `RESOLVE[id]` (`resolve::STRING_FORM`: a
+/// function of up to three strings and a context that answers a string or
+/// null) on `a`, `b`, `c`, reading the graph through `host` as `resolve_run`
+/// does (no reference is handed over). The answer's record is
+/// `resolve::encode_strings`: a string, null or a defer, then the effects the
+/// port returned for the route to perform (on) or compare (check).
+#[napi]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_run_strings(
+    env: Env,
+    session: u32,
+    keeps: bool,
+    view: u32,
+    text_view: u32,
+    epoch: u32,
+    generation: u32,
+    presence: f64,
+    id: u32,
+    a: String,
+    b: String,
+    c: String,
+    host: resolve::js_context::HostFn<'_>,
+) -> Result<Buffer> {
+    if keeps {
+        resolve::js_context::enter(session, epoch, generation);
+    }
+    let current = std::rc::Rc::new(resolve::outcome::Ref::new("", "", "calls", 1.0, 0.0, "", "unknown"));
+    let ctx = resolve::js_context::JsContext::new(&env, &host, session, keeps, view, text_view, presence as u64, current);
+    let outcome = resolve::guarded_run_strings(id, &a, &b, &c, &ctx).map_err(Error::from_reason)?;
+    let outcome = match ctx.deferred() {
+        Some(why) => resolve::StringOutcome::Defer(why),
+        None => outcome,
+    };
+    let effects = ctx.effects.borrow();
+    Ok(resolve::encode_strings(&outcome, &effects).into())
+}
+
+/// The reference dropped the import resolver's memos of a context object
+/// (`clearImportResolverMemos`): the kernel's of that view (`view`) go too.
+#[napi]
+pub fn resolve_drop_import_memos(session: u32, view: u32) {
+    resolve::js_context::drop_import_memos(session, view);
+}
+
+/// The resolver dropped every view of a session but its own context
+/// (`clearCaches`): the import memos of those views go (`keep_view` 0: none kept).
+#[napi]
+pub fn resolve_drop_import_memos_except(session: u32, keep_view: u32) {
+    resolve::js_context::drop_import_memos_except(session, keep_view);
+}
+
+/// Test support: a session's import memos, `[views, keys, bytes]`.
+#[napi]
+pub fn debug_resolve_import_memo_size(session: u32) -> Vec<f64> {
+    let (v, k, b) = resolve::js_context::import_memo_size(session);
+    vec![v as f64, k as f64, b as f64]
+}
+
+/// Test support: how many views of a session hold the import resolver's memos.
+#[napi]
+pub fn debug_resolve_import_memo_views(session: u32) -> u32 {
+    resolve::js_context::import_memo_views(session) as u32
+}
+
+/// Test support: what a ported caller reaches for `context.resolveModuleFile`
+/// (`resolve::import_path::resolve_module_file`), run as `resolve_run_strings`
+/// runs: `{"answer": …, "direct": bool, "hostCalls": n, "effects": [[member, arg], …]}`
+/// (`direct`: the port answered without calling the member).
+#[napi]
+#[allow(clippy::too_many_arguments)]
+pub fn debug_resolve_module_file_via_port(
+    env: Env,
+    session: u32,
+    keeps: bool,
+    view: u32,
+    text_view: u32,
+    epoch: u32,
+    generation: u32,
+    presence: f64,
+    a: String,
+    b: String,
+    c: String,
+    host: resolve::js_context::HostFn<'_>,
+) -> Result<String> {
+    if keeps {
+        resolve::js_context::enter(session, epoch, generation);
+    }
+    let current = std::rc::Rc::new(resolve::outcome::Ref::new("", "", "calls", 1.0, 0.0, "", "unknown"));
+    let ctx = resolve::js_context::JsContext::new(&env, &host, session, keeps, view, text_view, presence as u64, current);
+    let before = ctx.calls.get();
+    let answer = panic_guard::catch(|| Ok(resolve::import_path::resolve_module_file(&ctx, &a, &b, &c))).map_err(Error::from_reason)?;
+    if let Some(why) = ctx.deferred() {
+        return Err(Error::from_reason(format!("deferred: {why}")));
+    }
+    let q = |s: &str| String::from_utf16_lossy(&jsstring::json_stringify(&s.encode_utf16().collect::<Vec<u16>>()));
+    let answer = match answer {
+        None => "\"absent\"".to_string(),
+        Some(None) => "null".into(),
+        Some(Some(s)) => q(&s),
+    };
+    let effects: Vec<String> = ctx.effects.borrow().iter().map(|(m, arg)| format!("[{},{}]", q(m.name()), q(arg))).collect();
+    // The member's own call is one host call; a direct answer makes none of it.
+    let host_calls = ctx.calls.get() - before;
+    Ok(format!(
+        "{{\"answer\":{answer},\"hostCalls\":{host_calls},\"effects\":[{}],\"calledMember\":{}}}",
+        effects.join(","),
+        ctx.called_member(resolve::context::Member::ResolveModuleFile)
+    ))
+}
+
+/// Test support: `resolveImportPath` on a context given as data
+/// (`resolve::data_context`), one call after another on the same context (its
+/// memos kept between them). `calls`: a JSON list of `[importPath, fromFile,
+/// language]`; the answers a JSON list of `{"answer": string | null | {"defer": why}, "effects": [path…]}`.
+#[napi]
+pub fn debug_resolve_import_path_on_data(context: String, calls: String) -> Result<String> {
+    let run = || -> std::result::Result<String, String> {
+        let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
+        let calls = resolve::json::parse(&calls)?;
+        let calls = calls.as_arr().ok_or("calls that are not a list")?;
+        let q = |s: &str| String::from_utf16_lossy(&jsstring::json_stringify(&s.encode_utf16().collect::<Vec<u16>>()));
+        let mut out = Vec::with_capacity(calls.len());
+        for call in calls {
+            let args = call.strings().ok_or("a call that is not three strings")?;
+            if args.len() != 3 {
+                return Err("a call that is not three strings".into());
+            }
+            ctx.effects.borrow_mut().clear();
+            if let Some(t) = ctx.trace.borrow_mut().as_mut() {
+                t.clear();
+            }
+            let answer = match resolve::guarded_run_strings(resolve::RESOLVE.iter().position(|n| *n == "resolveImportPath").unwrap() as u32, &args[0], &args[1], &args[2], &ctx)? {
+                resolve::StringOutcome::Str(s) => q(&s),
+                resolve::StringOutcome::Null => "null".into(),
+                resolve::StringOutcome::Defer(why) => format!("{{\"defer\":{}}}", q(&why)),
+            };
+            let effects: Vec<String> = ctx.effects.borrow().iter().map(|(_, a)| q(a)).collect();
+            let trace = match ctx.trace.borrow().as_ref() {
+                Some(t) => format!(",\"trace\":[{}]", t.iter().map(|x| q(x)).collect::<Vec<_>>().join(",")),
+                None => String::new(),
+            };
+            out.push(format!("{{\"answer\":{answer},\"effects\":[{}]{trace}}}", effects.join(",")));
+        }
+        Ok(format!("[{}]", out.join(",")))
+    };
+    panic_guard::catch(run).map_err(Error::from_reason)
+}
+
+/// Test support: the milliseconds `resolveImportPath` takes on a context given
+/// as data for every call in order (`calls` as for
+/// `debugResolveImportPathOnData`), the context read and the calls parsed
+/// before the clock starts. Answers are counted (`[ms, non-null answers]`).
+#[napi]
+pub fn debug_resolve_import_path_time(context: String, calls: String) -> Result<Vec<f64>> {
+    let run = || -> std::result::Result<Vec<f64>, String> {
+        let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
+        let calls = resolve::json::parse(&calls)?;
+        let calls: Vec<Vec<String>> = calls.as_arr().ok_or("calls that are not a list")?.iter().map(|c| c.strings().ok_or("a call that is not strings")).collect::<std::result::Result<_, _>>()?;
+        let t0 = std::time::Instant::now();
+        let mut found = 0.0;
+        for c in &calls {
+            if let Ok(Some(_)) = resolve::import_path::resolve_import_path(&ctx, &c[0], &c[1], &c[2]) {
+                found += 1.0;
+            }
+        }
+        Ok(vec![t0.elapsed().as_secs_f64() * 1000.0, found])
+    };
+    panic_guard::catch(run).map_err(Error::from_reason)
+}
+
+/// Test support: one function of Node's `path` (`jspath`), `flavour` `posix`
+/// or `win32`, on each argument list of `cases` (a JSON list of lists, each
+/// string as `JSON.stringify` writes it); `cwd` a JSON string, `drives` a JSON
+/// list of `[device, value]` (the `process.env['=X:']` the platform holds),
+/// `isWindows` the platform, `unicode` the case tables (`""` the running
+/// version's, `"none"` none). The answers a JSON list (`null`: not exact).
+#[napi]
+pub fn debug_js_path(flavour: String, func: String, cases: String, cwd: String, drives: String, is_windows: bool, unicode: String) -> Result<String> {
+    panic_guard::catch(|| jspath::debug_run(&flavour, &func, &cases, &cwd, &drives, is_windows, &unicode)).map_err(Error::from_reason)
+}
+
+/// Forget a session's state (its resolver is gone), freeing what it kept.
+#[napi]
+pub fn resolve_end_session(session: u32) {
+    resolve::js_context::drop_session(session);
+}
+
+/// Move a session to `epoch` and `generation` now (the resolver cleared its
+/// caches, or a batch stored edges), freeing at once what they end.
+#[napi]
+pub fn resolve_session_epoch(session: u32, epoch: u32, generation: u32) {
+    resolve::js_context::enter(session, epoch, generation);
+}
+
+/// Test support: the bytes of the answers the calling thread's sessions keep.
+#[napi]
+pub fn debug_resolve_kept_bytes() -> f64 {
+    resolve::js_context::kept_bytes() as f64
+}
+
+/// Test support: how many answers a session keeps, `[epoch-long, generation-long]`.
+#[napi]
+pub fn debug_resolve_session(session: u32) -> Vec<u32> {
+    let (a, b) = resolve::js_context::session_sizes(session);
+    vec![a as u32, b as u32]
+}
+
+/// Test support: `RESOLVE[id]` run on a context given as data (`resolve::data_context`),
+/// with no callback: the reference and the context as JSON. The outcome's record.
+#[napi]
+pub fn debug_resolve_run_on_data(id: u32, reference: String, context: String) -> Result<Buffer> {
+    let run = || -> std::result::Result<Vec<u8>, String> {
+        let r = resolve::data_context::ref_from_json(&resolve::json::parse(&reference)?)?;
+        let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
+        let outcome = resolve::guarded_run(id, &r, &ctx)?;
+        Ok(resolve::outcome::encode(&outcome, &[]))
+    };
+    run().map(Buffer::from).map_err(Error::from_reason)
+}
+
+/// Test support: members of a context called by name through the callbacks
+/// (`resolve::probe`): `calls` a JSON list of `{"m": member, "a": [args]}`, the
+/// answers as JSON, each decoded by `JsContext` from what `host` returned. An
+/// answer the kernel could not take is the error `deferred: <why>`.
+#[napi]
+pub fn debug_resolve_members(env: Env, presence: f64, calls: String, host: resolve::js_context::HostFn<'_>) -> Result<String> {
+    let current = std::rc::Rc::new(resolve::outcome::Ref::new("", "", "calls", 1.0, 0.0, "", "unknown"));
+    let ctx = resolve::js_context::JsContext::new(&env, &host, 0, false, 0, 0, presence as u64, current);
+    let out = panic_guard::catch(|| resolve::probe::probe(&ctx, &calls)).map_err(Error::from_reason)?;
+    match ctx.deferred() {
+        Some(why) => Err(Error::from_reason(format!("deferred: {why}"))),
+        None => Ok(out),
+    }
+}
+
+/// Test support: one helper of a ported function alone (`resolve::debug_step`), as JSON.
+#[napi]
+pub fn debug_resolve_step(name: String, text: String, arg: String) -> Result<String> {
+    panic_guard::catch(|| resolve::debug_step(&name, &text, &arg)).map_err(Error::from_reason)
+}
+
+/// Test support: one step of a ported module on data that is not a text
+/// (`resolve::debug_step_on`): a packed node list as the route writes it
+/// (`writeNodes`), import mappings as JSON, or a text as UTF-16 units. `arg`
+/// holds the queries; the answers as the module's `debug_step` writes them.
+#[napi]
+pub fn debug_resolve_lookup(name: String, data: Buffer, arg: String) -> Result<String> {
+    panic_guard::catch(|| resolve::debug_step_on(&name, &data, &arg)).map_err(Error::from_reason)
+}
+
+// ---------------------------------------------------------------------------
+// JavaScript's regular expressions and string operations (src/jsre/,
+// src/jsstring.rs; docs/design/kernel-js-semantics.md). Test support only:
+// nothing in the route calls these.
+
+/// UTF-16LE bytes as units (a lone surrogate kept).
+fn le_units(b: &[u8]) -> Vec<u16> {
+    b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+}
+
+fn units_le(u: &[u16]) -> Buffer {
+    let mut out = Vec::with_capacity(u.len() * 2);
+    for &c in u {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    out.into()
+}
+
+fn jsre_tier(tier: &str) -> std::result::Result<Option<jsre::Tier>, String> {
+    Ok(match tier {
+        "auto" => None,
+        "translated" => Some(jsre::Tier::Translated),
+        "fallback" => Some(jsre::Tier::Fallback),
+        "hand" => Some(jsre::Tier::Hand),
+        other => return Err(format!("unknown tier {other}")),
+    })
+}
+
+/// A pattern in a tier (None: the one `JsRegex::new` picks), with the
+/// tables given, judged under V8 `v8` (None: the version handed over).
+fn jsre_build(source: &str, flags: &str, tier: Option<jsre::Tier>, tables: Option<&jsunicode::Tables>, v8: Option<&str>) -> std::result::Result<jsre::JsRegex, jsre::CompileError> {
+    match v8 {
+        Some(v) => jsre::JsRegex::with_runtime(source, flags, tier, tables, v),
+        None => jsre::JsRegex::with_tables(source, flags, tier, tables),
+    }
+}
+
+fn jsre_compile(source: &str, flags: &str, tier: &str, v8: Option<&str>) -> std::result::Result<jsre::JsRegex, String> {
+    jsre_build(source, flags, jsre_tier(tier)?, jsunicode::runtime(), v8).map_err(|e| e.0)
+}
+
+fn js_regex_info(source: &str, flags: &str, tables: Option<&'static jsunicode::Tables>, v8: Option<&str>) -> std::result::Result<String, String> {
+    let q = |s: &str| String::from_utf16_lossy(&jsstring::json_stringify(&s.encode_utf16().collect::<Vec<u16>>()));
+    Ok(match jsre_build(source, flags, None, tables, v8) {
+        Ok(re) => format!(
+            "{{\"tier\":\"{}\",\"groups\":{},\"reason\":{},\"translated\":{},\"regressSource\":{},\"inexact\":{}}}",
+            re.tier().name(),
+            re.group_count(),
+            re.refusal().map_or("null".into(), q),
+            re.translated().map_or("null".into(), q),
+            q(re.regress_source()),
+            re.inexact().map_or("null".into(), q),
+        ),
+        Err(e) if e.0.starts_with("no exact tier") || e.0.starts_with("regress refused") => match jsre_build(source, flags, Some(jsre::Tier::Fallback), tables, v8) {
+            Ok(re) => format!(
+                "{{\"tier\":\"none\",\"groups\":{},\"reason\":{},\"inexact\":{}}}",
+                re.group_count(),
+                re.refusal().map_or("null".into(), q),
+                q(re.inexact().unwrap_or(&e.0))
+            ),
+            Err(e2) => format!("{{\"tier\":\"none\",\"reason\":null,\"inexact\":{}}}", q(&format!("{}; {}", e.0, e2.0))),
+        },
+        Err(e) => format!("{{\"tier\":\"error\",\"error\":{}}}", q(&e.0)),
+    })
+}
+
+/// Test support: what the kernel does with a pattern, as JSON: its tier
+/// (`translated`, `fallback`, `hand`, or `error` with V8's message when the
+/// source is no pattern, or `none` when no tier reads it exactly), the
+/// translator's refusal, the translated pattern, tier 2's source. Read with
+/// the running Unicode version's tables.
+#[napi]
+pub fn debug_js_regex_info(source: String, flags: String, v8: Option<String>) -> Result<String> {
+    panic_guard::catch(|| js_regex_info(&source, &flags, jsunicode::runtime(), v8.as_deref())).map_err(Error::from_reason)
+}
+
+/// Test support: the same as a Node of Unicode `version` would have it read
+/// (a version not held: no tables), without touching the process's version.
+#[napi]
+pub fn debug_js_regex_info_under(source: String, flags: String, version: String, v8: Option<String>) -> Result<String> {
+    panic_guard::catch(|| js_regex_info(&source, &flags, jsunicode::tables_for(&version), v8.as_deref())).map_err(Error::from_reason)
+}
+
+/// Hand over the running `process.versions.v8`, once per process (the
+/// loader does it with the Unicode version). True when the proof has run
+/// under that V8 (by major.minor); false when it has not, and then no
+/// pattern has an exact tier (`jsre::engine`).
+#[napi]
+pub fn set_v8_version(version: String) -> bool {
+    jsre::engine::set_runtime(&version)
+}
+
+/// Test support: the V8 versions (major.minor) the proof has run under.
+#[napi]
+pub fn debug_js_v8_proven() -> Vec<String> {
+    jsre::engine::V8_PROVEN.iter().map(|s| s.to_string()).collect()
+}
+
+/// Test support: the operations of `jsre::debug::run_one` on each text
+/// (UTF-16LE), one serialized line per text, the pattern compiled in `tier`
+/// (`auto` for the tier `JsRegex::new` picks).
+#[napi]
+pub fn debug_js_regex_run(source: String, flags: String, tier: String, texts: Vec<Buffer>, v8: Option<String>) -> Result<Vec<String>> {
+    panic_guard::catch(|| {
+        let re = jsre_compile(&source, &flags, &tier, v8.as_deref())?;
+        Ok(texts
+            .iter()
+            .map(|b| {
+                let u = le_units(b);
+                let t = jsre::JsText::from_units(&u);
+                jsre::debug::run_one(&re, &t)
+            })
+            .collect())
+    })
+    .map_err(Error::from_reason)
+}
+
+/// Test support: where each match starts in each text (UTF-16LE), as
+/// `matchAll` finds them (the pattern needs `g`), in the tier
+/// `JsRegex::new` picks.
+#[napi]
+pub fn debug_js_regex_match_starts(source: String, flags: String, texts: Vec<Buffer>, v8: Option<String>) -> Result<Vec<Vec<u32>>> {
+    panic_guard::catch(|| {
+        let re = jsre_compile(&source, &flags, "auto", v8.as_deref())?;
+        texts
+            .iter()
+            .map(|b| {
+                let u = le_units(b);
+                let t = jsre::JsText::from_units(&u);
+                re.match_all(&t, 0).map(|ms| ms.iter().map(|m| m.start() as u32).collect()).map_err(|e| e.0.to_string())
+            })
+            .collect()
+    })
+    .map_err(Error::from_reason)
+}
+
+/// Test support: texts generated from a pattern's tree and its vocabulary
+/// (`jsre::sample`), as UTF-16LE.
+#[napi]
+pub fn debug_js_regex_texts(source: String, flags: String, seed: u32, count: u32) -> Vec<Buffer> {
+    let mut out: Vec<Buffer> = jsre::sample::samples(&source, &flags, u64::from(seed), count as usize).iter().map(|u| units_le(u)).collect();
+    out.extend(jsre::sample::vocabulary(&source, &flags).iter().map(|u| units_le(u)));
+    out
+}
+
+/// Test support: the milliseconds of each of `repeat` runs of one operation
+/// on a text (UTF-16LE) inside the kernel: `scan` (every match, as a `g`
+/// loop or `matchAll` does; a pattern without `g` scans from each match's
+/// end), `test` (once from 0), `replace` (the template `$&`).
+#[napi]
+pub fn debug_js_regex_time(source: String, flags: String, tier: String, text: Buffer, op: String, repeat: u32, v8: Option<String>) -> Result<Vec<f64>> {
+    panic_guard::catch(|| {
+        let re = jsre_compile(&source, &flags, &tier, v8.as_deref())?;
+        let u = le_units(&text);
+        let mut times = Vec::new();
+        for _ in 0..repeat.max(1) {
+            // The text's views are built inside the measured time, as they
+            // would be for each new text.
+            let t0 = std::time::Instant::now();
+            let t = jsre::JsText::from_units(&u);
+            let n = match op.as_str() {
+                "scan" => {
+                    let mut n = 0usize;
+                    let mut at = 0usize;
+                    while at <= t.len() {
+                        let Some(m) = re.find_at(&t, at, false) else { break };
+                        n += 1;
+                        at = if m.end() == m.start() { m.end() + 1 } else { m.end() };
+                    }
+                    n
+                }
+                "test" => usize::from(re.find_at(&t, 0, false).is_some()),
+                // Each line (split at `\n`) tested alone from 0, a text of
+                // its own as the reference makes one for each line.
+                "lines" => {
+                    let mut n = 0usize;
+                    let mut a = 0usize;
+                    loop {
+                        let b = u[a..].iter().position(|&c| c == 10).map_or(u.len(), |k| a + k);
+                        let line = jsre::JsText::from_units(&u[a..b]);
+                        n += usize::from(re.find_at(&line, 0, false).is_some());
+                        if b == u.len() {
+                            break;
+                        }
+                        a = b + 1;
+                    }
+                    n
+                }
+                "replace" => {
+                    let mut li = 0;
+                    re.replace(&t, jsre::Replacement::Template(jsre::JsStr::Ascii(b"$&")), &mut li).len()
+                }
+                other => return Err(format!("unknown op {other}")),
+            };
+            std::hint::black_box(n);
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        Ok(times)
+    })
+    .map_err(Error::from_reason)
+}
+
+/// Hand over the running Node's Unicode version (`process.versions.unicode`)
+/// before any pattern is compiled or case mapping asked for. True when the
+/// kernel holds that version's tables; false when it does not, and then
+/// everything that depends on the version is refused (`jsunicode`).
+#[napi]
+pub fn set_unicode_version(version: String) -> bool {
+    jsunicode::set_runtime(&version)
+}
+
+/// Test support: the versions held, and one version's tables as JSON
+/// (`{"versions":[…],"props":{name:[[lo,hi],…]},"lower":{cp:str},"upper":{…},"space":[…]}`),
+/// for comparing them with a Node of that version.
+#[napi]
+pub fn debug_js_unicode(version: String) -> String {
+    let q = |s: &str| String::from_utf16_lossy(&jsstring::json_stringify(&s.encode_utf16().collect::<Vec<u16>>()));
+    let mut out = format!("{{\"versions\":[{}]", jsunicode::versions().iter().map(|v| q(v)).collect::<Vec<_>>().join(","));
+    if let Some(t) = jsunicode::tables_for(&version) {
+        let rs = |r: &[(u32, u32)]| r.iter().map(|(a, b)| format!("[{a},{b}]")).collect::<Vec<_>>().join(",");
+        out.push_str(",\"props\":{");
+        out.push_str(&t.property_names().iter().map(|n| format!("{}:[{}]", q(n), rs(t.property(n).unwrap()))).collect::<Vec<_>>().join(","));
+        out.push_str("},\"space\":[");
+        out.push_str(&rs(t.space()));
+        out.push(']');
+        for (key, f) in [("lower", jsunicode::Tables::lower as fn(&jsunicode::Tables, u32) -> Option<&str>), ("upper", jsunicode::Tables::upper)] {
+            let mut entries = Vec::new();
+            for c in 0..=0x10FFFFu32 {
+                if let Some(m) = f(t, c) {
+                    entries.push(format!("\"{c}\":{}", q(m)));
+                }
+            }
+            out.push_str(&format!(",\"{key}\":{{{}}}", entries.join(",")));
+        }
+    }
+    out.push('}');
+    out
+}
+
+/// Test support: one of JavaScript's string operations (`jsstring.rs`) on
+/// UTF-16LE arguments; the answer serialized as `jsre::debug::ser` writes
+/// it.
+#[napi]
+pub fn debug_js_string(op: String, args: Vec<Buffer>, nums: Vec<f64>) -> Result<String> {
+    panic_guard::catch(|| {
+        let a: Vec<Vec<u16>> = args.iter().map(|b| le_units(b)).collect();
+        jsstring::debug_op(&op, &a, &nums, jsunicode::runtime())
+    })
+    .map_err(Error::from_reason)
+}
+
+/// Test support: a string operation as a Node of Unicode `version` would
+/// answer it (a version not held: case mappings outside ASCII REFUSED),
+/// without touching the process's version.
+#[napi]
+pub fn debug_js_string_under(op: String, args: Vec<Buffer>, nums: Vec<f64>, version: String) -> Result<String> {
+    panic_guard::catch(|| {
+        let a: Vec<Vec<u16>> = args.iter().map(|b| le_units(b)).collect();
+        jsstring::debug_op(&op, &a, &nums, jsunicode::tables_for(&version))
+    })
+    .map_err(Error::from_reason)
 }
 
 #[cfg(test)]
