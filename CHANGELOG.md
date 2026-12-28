@@ -66,6 +66,19 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Sync restores inferred call links when temporarily unreadable source files become readable again.
+- Sync preserves existing symbols when it cannot inspect files or directories because of permissions and reports which paths need attention.
+- Sync keeps JavaScript and TypeScript calls linked to their definitions while the calling file is temporarily unreadable and refreshes those links when access returns.
+- Sync updates unchanged Shopify JSON templates and section groups when a theme marker is added or removed.
+- CodeGraph no longer overwrites or deletes existing files when an MCP session starts watching a project or hands it over to another session.
+- `codegraph uninit` now asks you to retry if another process is building or updating the project index.
+- Checking MCP status during an index rebuild no longer interrupts the rebuild.
+- `codegraph uninit` now refuses to remove a parent project's index when a nested index is being rebuilt or the selected index changes.
+- When you enable CodeGraph permissions or the prompt hook for Claude Code, the installer now saves a copy of your settings before replacing malformed values.
+- Refreshing agent settings now continues with other agents when one configuration cannot be read.
+- The installer now leaves agent settings intact and names the affected file when it cannot read the settings.
+- The installer now reports a partial Claude Code setup when it changes some files but cannot finish configuring the agent.
+- Updating agent settings during installation now leaves existing neighboring files intact.
 - When CodeGraph's shared background server is unavailable, an agent session now resumes watching for edits between questions after a failed connection attempt.
 - If the session updating the index closes, another session on the same project can take over automatic updates.
 - Agent sessions that ask their first question at the same time no longer get a writer lock error when the shared background server is unavailable.
@@ -115,6 +128,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing no longer fails on calls inside Kotlin types or their extensions when the type name matches a built-in JavaScript property (re-index such projects to pick it up).
 - A number, boolean, or object in the `extends` setting of a TypeScript or JavaScript project no longer stops indexing.
 - Looking up a function again right after an edit no longer shows another function’s code under its name.
+- Opening or initializing a project preserves linked ignore files in the index directory and leaves their targets untouched.
 
 ## [1.6.7] - 2026-11-30
 
