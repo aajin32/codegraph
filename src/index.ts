@@ -534,11 +534,12 @@ export class CodeGraph {
    * the per-row `nodes_fts` delete-trigger churn blocks the main thread long
    * enough to trip the #850 liveness watchdog before indexing even starts, so a
    * full re-index could never recover the bad state (#1067). Discarding the
-   * files is O(1) regardless of size, reclaims the disk, and sidesteps opening
-   * (and running migrations against) the poisoned database entirely.
+   * files reclaims the disk and avoids per-row work and migration on the old
+   * database.
    *
-   * Takes the write lock before removing any database file. The returned
-   * instance holds it until its first indexAll() finishes or it is closed.
+   * Takes the write lock and verifies the existing database before removing
+   * any files. The returned instance holds the lock until its first indexAll()
+   * finishes or it is closed.
    */
   static async recreate(projectRoot: string): Promise<CodeGraph> {
     await initGrammars();
@@ -563,16 +564,13 @@ export class CodeGraph {
         // On Windows, give a server that holds the project only to read it,
         // and so has no writer lock the rebuild could wait on, time to see the
         // rebuild and close the database (it looks once a second).
-        removeDatabaseFiles(dbPath, { heldRetryMs: 10_000 });
+        removeDatabaseFiles(dbPath, { heldRetryMs: 10_000, verifyReplacement: true });
       } catch (err) {
-        // POSIX unlinks an open file fine; this fires mainly on Windows when a
-        // live daemon/MCP server still holds the database. Turn the raw EBUSY into
-        // an actionable instruction instead of a generic failure.
         const reason = err instanceof Error ? err.message : String(err);
         throw new Error(
-          `Could not rebuild the index — the database file is in use (${reason}). ` +
-            `Stop any running CodeGraph MCP server/daemon for this project and retry, ` +
-            `or remove the ${path.dirname(dbPath)} directory and run "codegraph init".`
+          `Could not rebuild the index (${reason}). Check access and retry. ` +
+            `To start a fresh index, stop all writers, move "${path.dirname(dbPath)}" aside, and run "codegraph init".`,
+          { cause: err },
         );
       }
 
@@ -1260,6 +1258,7 @@ export class CodeGraph {
       }
       let syncComplete = false;
       try {
+        this.resolver.trackSyncCallerReadDenials((filePath) => this.orchestrator.deferProbedCallerRebind(filePath));
         // Captured BEFORE the sync runs: the sync's own incremental writes
         // populate vocab rows for the files it touches, so an end-of-sync
         // emptiness check would see "non-empty" and skip the backfill forever,
@@ -1734,7 +1733,8 @@ export class CodeGraph {
             result.definitionDelta,
             result.changedFilePaths ?? [],
             edgesBeforeRetry,
-            (filePath, fd, stats) => this.resolver.stageCallerSource(filePath, fd, stats)
+            (filePath, fd, stats) => this.resolver.stageCallerSource(filePath, fd, stats),
+            (filePath, ref, edge) => this.resolver.rememberCallerEdge(filePath, ref, edge)
           );
           // And the failed refs under those names: a call that failed only
           // because two definitions shared its name (`x.go()` with `go` in two
@@ -1990,6 +1990,12 @@ export class CodeGraph {
           try { this.queries.setMetadata('index_state', 'complete'); } catch { /* advisory */ }
         }
 
+        const deniedCallers = this.resolver.finishCallerRebinds();
+        if (deniedCallers.size > 0) {
+          for (const file of deniedCallers) this.orchestrator.deferCallerRebind(file);
+          result.failedFilePaths = [...new Set([...(result.failedFilePaths ?? []), ...deniedCallers])];
+          result.permissionDeniedPaths = [...new Set([...(result.permissionDeniedPaths ?? []), ...deniedCallers])];
+        }
         this.orchestrator.finishGitIndexState(gitState, fullReconcile, result.failedFilePaths);
 
         if (fullReconcile && result.filesChecked > 0) this.pendingFullReconcile = false;
@@ -2003,6 +2009,7 @@ export class CodeGraph {
       } finally {
         try {
           this.resolver.clearStagedCallerSources();
+          for (const file of this.resolver.finishCallerRebinds()) this.orchestrator.deferCallerRebind(file);
           this.orchestrator.finishCallerRecovery(syncComplete);
         } finally {
           // Mirror indexAll's teardown: stop the valve, then restore the
