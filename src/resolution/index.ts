@@ -21,7 +21,7 @@ import {
   isImportableKind,
   CPP_DEFINE_SIGNATURE,
 } from './types';
-import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
+import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, pythonExplicitParentCallUsesFiles, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
 import { isPythonImportStatementModule } from './name-matcher';
 import { isJsThisCall } from './name-matcher';
 import { isVisibleCppMacro, clearCppMacroVisibility } from './cpp-macro-visibility';
@@ -48,6 +48,7 @@ import { pythonSelfCallReaches } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
+import { isShopifyThemeMarkerFile } from '../extraction/grammars';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
 import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-constant-paths';
@@ -500,6 +501,7 @@ export class ReferenceResolver {
   }>();
   private deniedCallerRebinds = new Set<string>();
   private deferProbedCallerRebind?: (filePath: string) => boolean;
+  private persistRestoredCallerRetries?: (files: ReadonlySet<string>) => void;
   private workerReadDenials?: Set<string>;
   private importMappingCache: LRUCache<string, ImportMapping[]>;
   private reExportCache: LRUCache<string, ReExport[]>;
@@ -559,6 +561,9 @@ export class ReferenceResolver {
   private nodesByKindCache = new Map<Node['kind'], Node[]>();
   // Filesystem existence probes behind context.fileExists (paths not in knownFiles).
   private fileExistsMemo = new Map<string, boolean>();
+  private useIndexedShopifyOwners = false;
+  private shopifyOwners?: Map<string, string | null>;
+  private readonly shopifyContexts = new Map<ResolutionContext, Map<string | null | undefined, ResolutionContext>>();
   /** By file and needle, whether the file holds the needle (fileContains); dropped with the content cache. */
   private fileContainsMemo = new Map<string, boolean>();
   /** Set only on the resolver staging a sync's synthesis. */
@@ -904,6 +909,7 @@ export class ReferenceResolver {
     this.supertypeGen++;
     this.nodesByKindCache.clear();
     this.fileExistsMemo.clear();
+    this.shopifyContexts.clear();
     this.fileContainsMemo.clear();
     this.manifestScopes.clear();
     this.installedPackages.clear();
@@ -1039,12 +1045,17 @@ export class ReferenceResolver {
     this.workerReadDenials = new Set();
   }
 
-  trackSyncCallerReadDenials(deferProbedCallerRebind: (filePath: string) => boolean): void {
+  trackSyncCallerReadDenials(
+    deferProbedCallerRebind: (filePath: string) => boolean,
+    persistRestoredCallerRetries: (files: ReadonlySet<string>) => void
+  ): void {
     this.deferProbedCallerRebind = deferProbedCallerRebind;
+    this.persistRestoredCallerRetries = persistRestoredCallerRetries;
   }
 
   finishCallerRebinds(): Set<string> {
     this.deferProbedCallerRebind = undefined;
+    this.persistRestoredCallerRetries = undefined;
     const denied = this.deniedCallerRebinds;
     this.deniedCallerRebinds = new Set();
     this.priorCallerEdges.clear();
@@ -1825,7 +1836,19 @@ export class ReferenceResolver {
     };
     const candidates = this.queries.getFailedPythonAttrRefKeys(closure);
     const load = (keys: typeof candidates) => this.queries.getUnresolvedReferencesByIds(keys.map((k) => k.id));
-    if (new Set(candidates.map(keyOf)).size <= ceiling) return resolvable(load(candidates));
+    const withExplicitParentCalls = (attrs: UnresolvedReference[] | null): UnresolvedReference[] | null => {
+      // Keep the existing attribute budget. Two-part calls are bounded
+      // separately by importer files and reference rows, including positions
+      // sharing a caller and spelling but with different lexical bindings.
+      const limit = Math.floor(Math.min(ceiling, 2000));
+      if (limit < 1 || closure.length === 0 || closure.length > limit) return attrs;
+      const ids = this.queries.getFailedPythonExplicitParentCallIds(closure, limit + 1);
+      if (ids.length === 0 || ids.length > limit) return attrs;
+      const calls = this.queries.getUnresolvedReferencesByIds(ids).filter(ref =>
+        ref.filePath && ref.language && pythonExplicitParentCallUsesFiles(ref as UnresolvedRef, touchedSet, this.context));
+      return calls.length > 0 ? [...(attrs ?? []), ...calls] : attrs;
+    };
+    if (new Set(candidates.map(keyOf)).size <= ceiling) return withExplicitParentCalls(resolvable(load(candidates)));
 
     const assigned = new Set<string>();
     const defined = new Set<string>();
@@ -1875,7 +1898,7 @@ export class ReferenceResolver {
       if (subclassing.has(ref.filePath) && (segs[0] === 'self' || segs[0] === 'cls')) return true;
       return calling.has(ref.filePath) && [...assignedCallees(ref.filePath, attr)].some((c) => defined.has(c));
     });
-    return new Set(kept.map(keyOf)).size <= ceiling ? resolvable(load(kept)) : null;
+    return withExplicitParentCalls(new Set(kept.map(keyOf)).size <= ceiling ? resolvable(load(kept)) : null);
   }
 
   resolveOne(ref: UnresolvedRef): ResolvedRef | null {
@@ -1907,6 +1930,59 @@ export class ReferenceResolver {
     } finally {
       this.context = outer;
     }
+  }
+
+  useIndexedShopifyJsonOwners(enabled: boolean): void {
+    this.useIndexedShopifyOwners = enabled;
+    this.shopifyOwners = undefined;
+    if (this.shopifyContexts.size > 0) {
+      this.shopifyContexts.clear();
+      advanceKernelEpoch(this.kernelSession);
+    }
+  }
+
+  private shopifyContextFor(ref: UnresolvedRef): ResolutionContext {
+    if (ref.language !== 'liquid') return this.context;
+    let root: string | null | undefined;
+    if (this.useIndexedShopifyOwners) {
+      this.shopifyOwners ??= this.queries.getShopifyJsonOwners();
+      root = this.shopifyOwners.get(ref.filePath);
+    }
+    // Each marker view delegates node lookups to the active resolution
+    // context, which can filter mocks from production references.
+    const base = this.context;
+    let views = this.shopifyContexts.get(base);
+    if (!views) {
+      views = new Map();
+      this.shopifyContexts.set(base, views);
+    }
+    const cached = views.get(root);
+    if (cached) return cached;
+
+    let fileExists: ResolutionContext['fileExists'];
+    if (root === undefined) {
+      // The Shopify matcher only probes markers. Give both resolvers real
+      // file checks even when an indexed path now names a directory.
+      const markers = new Map<string, boolean>();
+      fileExists = (file) => {
+        const cachedMarker = markers.get(file);
+        if (cachedMarker !== undefined) return cachedMarker;
+        const fullPath = lexicalPathWithinRoot(this.projectRoot, file);
+        const present = fullPath !== null && isShopifyThemeMarkerFile(fullPath);
+        if (markers.size >= 200_000) markers.clear();
+        markers.set(file, present);
+        return present;
+      };
+    } else {
+      // Expose the confirmed owner even for an indirect rebind outside the
+      // sync scope or while a marker is temporarily unreadable.
+      const marker = root === null ? null : root === '' ? 'layout/theme.liquid' : `${root}/layout/theme.liquid`;
+      fileExists = (file) => file === marker;
+    }
+    const context = { ...base, fileExists };
+    if (this.kernelSession) bindKernelContext(context, this.kernelSession);
+    views.set(root, context);
+    return context;
   }
 
   private resolveOneIn(ref: UnresolvedRef): ResolvedRef | null {
@@ -2100,7 +2176,7 @@ export class ReferenceResolver {
 
     // A section or snippet a Shopify theme's file names is that theme's own,
     // or nothing: Shopify never looks in another theme (see ./shopify-themes).
-    const themeFile = matchShopifyThemeFile(ref, this.context);
+    const themeFile = matchShopifyThemeFile(ref, this.shopifyContextFor(ref));
     if (themeFile !== undefined) return themeFile;
 
     // A TS/JS `super.run(…)` runs the method of the class's parent or a
@@ -2500,8 +2576,8 @@ export class ReferenceResolver {
   /**
    * Create edges from resolved references
    */
-  createEdges(resolved: ResolvedRef[], unresolved?: UnresolvedRef[]): Edge[] {
-    const edges: Edge[] = resolved.flatMap((ref) => {
+  createEdges(resolved: ResolvedRef[]): Edge[] {
+    return resolved.flatMap((ref) => {
       // `function_ref` (#756) is internal-only: it persists as a `references`
       // edge (the registration site depends on the callback), distinguishable
       // by metadata.resolvedBy === 'function-ref'. callers/impact already
@@ -2595,19 +2671,36 @@ export class ReferenceResolver {
         },
       }));
     });
-    if (this.deniedCallerRebinds.size > 0 && unresolved) {
-      // Keep the last answer for any rebind whose caller could no longer be
-      // read. Its file will be re-extracted once it can be read again.
-      for (const ref of unresolved) {
-        if (this.deniedCallerRebinds.has(ref.filePath)) {
-          const previous = this.priorEdgesForDeniedRef(ref);
-          if (previous) {
-            for (const edge of previous) edges.push(edge);
-          }
-        }
-      }
+  }
+
+  private prepareResolutionPersistence(result: ResolutionResult): {
+    edges: Edge[];
+    restoredRowIds?: number[];
+    unresolvedForCleanup: UnresolvedRef[];
+  } {
+    this.rejectDeniedRebinds(result);
+    const edges = this.createEdges(result.resolved);
+    let restoredRowIds: number[] | undefined;
+    let restoredCallers: Set<string> | undefined;
+    let unresolvedForCleanup = result.unresolved;
+    if (this.deniedCallerRebinds.size > 0) {
+      unresolvedForCleanup = result.unresolved.filter((ref) => {
+        if (!this.deniedCallerRebinds.has(ref.filePath)) return true;
+        const previous = this.priorEdgesForDeniedRef(ref);
+        if (!previous) return true;
+        for (const edge of previous) edges.push(edge);
+
+        // A restored edge already represents this site. Consume only its
+        // exact row after writing the edge, so another config change cannot
+        // requeue both. Caller recovery still retries the file itself.
+        if (ref.rowId == null || !this.persistRestoredCallerRetries) return true;
+        (restoredCallers ??= new Set()).add(ref.filePath);
+        (restoredRowIds ??= []).push(ref.rowId);
+        return false;
+      });
     }
-    return edges;
+    if (restoredCallers) this.persistRestoredCallerRetries?.(restoredCallers);
+    return { edges, restoredRowIds, unresolvedForCleanup };
   }
 
   /**
@@ -2619,11 +2712,10 @@ export class ReferenceResolver {
    * when a batch boundary split a caller's same-named call sites, the later
    * sites' edges were silently never created (#1269).
    */
-  private static partitionResolvedCleanup(resolved: ResolvedRef[]): {
+  private static partitionResolvedCleanup(resolved: ResolvedRef[], rowIds: number[] = []): {
     rowIds: number[];
     legacyKeys: Array<{ fromNodeId: string; referenceName: string; referenceKind: string }>;
   } {
-    const rowIds: number[] = [];
     const legacyKeys: Array<{ fromNodeId: string; referenceName: string; referenceKind: string }> = [];
     for (const r of resolved) {
       if (r.original.rowId != null) rowIds.push(r.original.rowId);
@@ -2707,8 +2799,7 @@ export class ReferenceResolver {
     const result = this.resolveAll(unresolvedRefs, onProgress);
 
     // Create edges from resolved references
-    this.rejectDeniedRebinds(result);
-    const edges = this.createEdges(result.resolved, result.unresolved);
+    const { edges, restoredRowIds, unresolvedForCleanup } = this.prepareResolutionPersistence(result);
 
     // Insert edges into database
     if (edges.length > 0) {
@@ -2716,8 +2807,8 @@ export class ReferenceResolver {
     }
 
     // Clean up resolved refs from unresolved_refs table so metrics are accurate
-    if (result.resolved.length > 0) {
-      const { rowIds, legacyKeys } = ReferenceResolver.partitionResolvedCleanup(result.resolved);
+    if (result.resolved.length > 0 || restoredRowIds) {
+      const { rowIds, legacyKeys } = ReferenceResolver.partitionResolvedCleanup(result.resolved, restoredRowIds);
       this.queries.deleteReferencesByRowIds(rowIds);
       this.queries.deleteSpecificResolvedReferences(legacyKeys);
     }
@@ -2731,8 +2822,8 @@ export class ReferenceResolver {
     // invariant in status form: after a COMPLETED pass nothing it processed
     // is still 'pending', so any pending row at rest belongs to an
     // interrupted run and the sweep can key off the pending count.
-    if (result.unresolved.length > 0) {
-      const { byRowId, legacyKeys } = ReferenceResolver.partitionFailedCleanup(this.nonDeferredFailures(result.unresolved));
+    if (unresolvedForCleanup.length > 0) {
+      const { byRowId, legacyKeys } = ReferenceResolver.partitionFailedCleanup(this.nonDeferredFailures(unresolvedForCleanup));
       this.queries.markReferencesFailedByRowIds(byRowId);
       this.queries.markReferencesFailed(legacyKeys);
     }
@@ -2749,29 +2840,31 @@ export class ReferenceResolver {
    * liveness-watchdog thread (#850/#1091) and a retry set is unbounded when
    * a large edit lands many popular symbol names at once.
    */
-  async resolveAndPersistListYielding(refs: UnresolvedReference[]): Promise<ResolutionResult> {
+  async resolveAndPersistListYielding(
+    refs: UnresolvedReference[],
+    warmCaches = true,
+  ): Promise<ResolutionResult> {
     const prerequisites = refs.filter(ReferenceResolver.isPrerequisite);
     if (prerequisites.length > 0 && prerequisites.length < refs.length) {
-      const first = await this.resolveAndPersistListYielding(prerequisites);
-      const rest = await this.resolveAndPersistListYielding(refs.filter((ref) => !ReferenceResolver.isPrerequisite(ref)));
+      const first = await this.resolveAndPersistListYielding(prerequisites, warmCaches);
+      const rest = await this.resolveAndPersistListYielding(refs.filter((ref) => !ReferenceResolver.isPrerequisite(ref)), warmCaches);
       return ReferenceResolver.mergeResults(first, rest);
     }
     const maybeYield = createYielder();
-    const result = await this.resolveBatchYielding(refs, maybeYield);
+    const result = await this.resolveBatchYielding(refs, maybeYield, warmCaches);
     await this.persistResolutionResult(result, maybeYield);
     return result;
   }
 
   private async persistResolutionResult(result: ResolutionResult, maybeYield: MaybeYield): Promise<number> {
     const PERSIST_CHUNK = 1000;
-    this.rejectDeniedRebinds(result);
-    const edges = this.createEdges(result.resolved, result.unresolved);
+    const { edges, restoredRowIds, unresolvedForCleanup } = this.prepareResolutionPersistence(result);
     for (let i = 0; i < edges.length; i += PERSIST_CHUNK) {
       this.queries.insertEdges(edges.slice(i, i + PERSIST_CHUNK));
       await maybeYield();
     }
 
-    const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved);
+    const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved, restoredRowIds);
     for (let i = 0; i < resolvedCleanup.rowIds.length; i += PERSIST_CHUNK) {
       this.queries.deleteReferencesByRowIds(resolvedCleanup.rowIds.slice(i, i + PERSIST_CHUNK));
       await maybeYield();
@@ -2781,7 +2874,7 @@ export class ReferenceResolver {
       await maybeYield();
     }
 
-    const failedCleanup = ReferenceResolver.partitionFailedCleanup(this.nonDeferredFailures(result.unresolved));
+    const failedCleanup = ReferenceResolver.partitionFailedCleanup(this.nonDeferredFailures(unresolvedForCleanup));
     for (let i = 0; i < failedCleanup.byRowId.length; i += PERSIST_CHUNK) {
       this.queries.markReferencesFailedByRowIds(failedCleanup.byRowId.slice(i, i + PERSIST_CHUNK));
       await maybeYield();
@@ -2891,9 +2984,10 @@ export class ReferenceResolver {
    */
   private async resolveBatchYielding(
     batch: UnresolvedReference[],
-    maybeYield: MaybeYield
+    maybeYield: MaybeYield,
+    warmCaches = true,
   ): Promise<ResolutionResult> {
-    this.warmCaches();
+    if (warmCaches) this.warmCaches();
     this.advanceSupertypeGeneration();
 
     const resolved: ResolvedRef[] = [];
@@ -3218,7 +3312,8 @@ export class ReferenceResolver {
         parallel.shareFrameworks ? this.getDetectedFrameworks() : undefined,
         worth,
         parallel.beforePool,
-        workerModuleConfigFiles
+        workerModuleConfigFiles,
+        this.useIndexedShopifyOwners,
       );
       if (p && this.deferProbedCallerRebind) {
         p.reportReadDenials((files) => {
@@ -3494,8 +3589,7 @@ export class ReferenceResolver {
       // next batch out now and inserts while it resolves: the same writes in
       // the same order, and nothing the workers read differs.
       tLp = Date.now();
-      this.rejectDeniedRebinds(result);
-      const edges = this.createEdges(result.resolved, result.unresolved);
+      const { edges, restoredRowIds, unresolvedForCleanup } = this.prepareResolutionPersistence(result);
       lp('createEdges', tLp);
       const readEdge = edges.some((e) => RESOLUTION_READ_EDGE_KINDS.includes(e.kind));
       if (readEdge) nextInFlight = null;
@@ -3520,7 +3614,7 @@ export class ReferenceResolver {
       // attempt instead of being swept out with this batch's rows (#1269).
       tLp = Date.now();
       let removedThisBatch = 0;
-      const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved);
+      const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved, restoredRowIds);
       for (let i = 0; i < resolvedCleanup.rowIds.length; i += PERSIST_CHUNK) {
         removedThisBatch += this.queries.deleteReferencesByRowIds(resolvedCleanup.rowIds.slice(i, i + PERSIST_CHUNK));
         await maybeYield();
@@ -3536,8 +3630,8 @@ export class ReferenceResolver {
       // only see pending rows) but stay retryable when a later sync adds a
       // symbol that could satisfy them (#1240).
       tLp = Date.now();
-      const failures = this.nonDeferredFailures(result.unresolved);
-      const deferredCount = result.unresolved.length - failures.length;
+      const failures = this.nonDeferredFailures(unresolvedForCleanup);
+      const deferredCount = unresolvedForCleanup.length - failures.length;
       const failedCleanup = ReferenceResolver.partitionFailedCleanup(failures);
       for (let i = 0; i < failedCleanup.byRowId.length; i += PERSIST_CHUNK) {
         removedThisBatch += this.queries.markReferencesFailedByRowIds(failedCleanup.byRowId.slice(i, i + PERSIST_CHUNK));
