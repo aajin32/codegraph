@@ -52,6 +52,7 @@ import { parse as parseJsonc } from 'jsonc-parser';
 import {
   AgentTarget,
   DetectionResult,
+  FileTrackingOptions,
   InstallOptions,
   Location,
   WriteResult,
@@ -59,6 +60,7 @@ import {
 import {
   atomicWriteFileSync,
   ConfigNotEditableError,
+  writeWithFileTracking,
   isJsonObject,
   jsonDeepEqual,
   removeMarkedSection,
@@ -180,39 +182,49 @@ class OpencodeTarget implements AgentTarget {
     return { installed, alreadyConfigured, configPath: file };
   }
 
-  install(loc: Location, _opts: InstallOptions): WriteResult {
-    const files: WriteResult['files'] = [];
-    const active = configPath(loc);
-    const agents = instructionsPath(loc);
-    const legacy = loc === 'global' ? legacyWindowsConfigDir() : null;
-    preflightLegacyWindowsState(legacy, active, false);
-    files.push(writeMcpEntry(active));
+  install(loc: Location, opts: InstallOptions): WriteResult {
+    return writeWithFileTracking(opts, (files) => {
+      const active = configPath(loc);
+      const agents = instructionsPath(loc);
+      const legacy = loc === 'global' ? legacyWindowsConfigDir() : null;
+      preflightLegacyWindowsState(legacy, active, false);
+      files.push(writeMcpEntry(active));
 
-    // AGENTS.md gets the short marker-fenced CodeGraph block (#704):
-    // subagents and non-MCP harnesses read AGENTS.md but never the MCP
-    // initialize instructions. Upsert self-heals a stale pre-#529 block, and
-    // the plain block an earlier install wrote. OpenCode's block names the
-    // tool as OpenCode lists it, `codegraph_codegraph_explore` (#1267).
-    files.push(upsertInstructionsEntry(agents, OPENCODE_INSTRUCTIONS_BLOCK));
+      // AGENTS.md gets the short marker-fenced CodeGraph block (#704):
+      // subagents and non-MCP harnesses read AGENTS.md but never the MCP
+      // initialize instructions. Upsert self-heals a stale pre-#529 block, and
+      // the plain block an earlier install wrote. OpenCode's block names the
+      // tool as OpenCode lists it, `codegraph_codegraph_explore` (#1267).
+      files.push(upsertInstructionsEntry(agents, OPENCODE_INSTRUCTIONS_BLOCK));
 
-    // Self-heal a pre-#535 install that wrote to %APPDATA%/opencode —
-    // opencode never reads it, so anything of ours there is stale.
-    files.push(...cleanupLegacyWindowsState(legacy, active, agents, false));
-
-    return { files };
+      // Self-heal a pre-#535 install that wrote to %APPDATA%/opencode —
+      // opencode never reads it, so anything of ours there is stale.
+      const beforeCleanup = files.length;
+      try {
+        cleanupLegacyWindowsState(legacy, active, agents, false, files);
+      } catch (err) {
+        // The failure report describes completed file changes. Removing an
+        // MCP entry rewrites the legacy JSON or JSONC file in place.
+        for (const file of files.slice(beforeCleanup)) {
+          if (file.action === 'removed' && /\.jsonc?$/.test(file.path)) file.action = 'updated';
+        }
+        throw err;
+      }
+    });
   }
 
-  uninstall(loc: Location): WriteResult {
-    const files: WriteResult['files'] = [];
-    const file = configPath(loc);
-    const agents = instructionsPath(loc);
-    const legacy = loc === 'global' ? legacyWindowsConfigDir() : null;
-    preflightLegacyWindowsState(legacy, file, true);
-    const notes = leftInPlaceNotes(file, readConfigText(file), 'mcp');
-    files.push(removeMcpEntryAt(file));
-    files.push(removeInstructionsEntry(loc));
-    files.push(...cleanupLegacyWindowsState(legacy, file, agents, true));
-    return { files, notes };
+  uninstall(loc: Location, opts: FileTrackingOptions = {}): WriteResult {
+    return writeWithFileTracking(opts, (files, notes) => {
+      const file = configPath(loc);
+      const agents = instructionsPath(loc);
+      const legacy = loc === 'global' ? legacyWindowsConfigDir() : null;
+      preflightLegacyWindowsState(legacy, file, true);
+      notes.push(...leftInPlaceNotes(file, readConfigText(file), 'mcp'));
+      files.push(removeMcpEntryAt(file));
+      files.push(removeInstructionsEntry(loc));
+      cleanupLegacyWindowsState(legacy, file, agents, true, files);
+      return notes;
+    });
   }
 
   printConfig(loc: Location): string {
@@ -388,21 +400,25 @@ function cleanupLegacyWindowsState(
   active: string,
   activeAgents: string,
   removing: boolean,
-): WriteResult['files'] {
-  if (!dir) return [];
-  const out: WriteResult['files'] = [];
+  files: WriteResult['files'],
+): void {
+  if (!dir) return;
   for (const file of legacyWindowsFiles(dir)) {
     if (sameConfigDestination(active, file)) continue;
     assertLegacyWindowsConfig(file, removing);
     const result = removeMcpEntryAt(file);
-    if (result.action === 'removed') out.push(result);
+    if (result.action === 'removed') files.push(result);
   }
   const agents = path.join(dir, 'AGENTS.md');
   if (!sameConfigDestination(activeAgents, agents)) {
     const action = removeMarkedSection(agents, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
-    if (action === 'removed') out.push({ path: agents, action });
+    if (action === 'remove-failed' && !removing) {
+      throw new ConfigNotEditableError(
+        `Could not remove CodeGraph instructions from ${agents}. Remove the CodeGraph section there or check permissions and retry \`codegraph install\`.`,
+      );
+    }
+    if (action === 'removed' || action === 'remove-failed') files.push({ path: agents, action });
   }
-  return out;
 }
 
 /**

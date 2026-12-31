@@ -5,7 +5,7 @@ import { TreeSitterExtractor } from './tree-sitter';
 import { getParser } from './grammars';
 import { indexParseBudgetMs, parseTimeoutMessage, parseWithinBudget } from './parse-budget';
 import { pushAll } from '../utils';
-import { cfmlInterpolationRanges } from './cfml-interpolation';
+import { cfmlAdjacentRanges, cfmlInterpolationRanges } from './cfml-interpolation';
 import { isBareScriptCfml } from './cfml-source';
 
 export { isBareScriptCfml };
@@ -49,31 +49,196 @@ const TAG_EXPRESSION_TYPES: ReadonlySet<string> = new Set([
   'arrow_function',
 ]);
 
-/** Re-parses of a tag file at most, for `<cfscript>` blocks the tag grammar read past a close tag (closeUnclosedScriptBlocks). */
+/** Re-parses of a tag file at most, for `<cfscript>` blocks the tag grammar read past a close tag (repairTagErrors). */
 const MAX_SCRIPT_REPARSES = 16;
 
-/**
- * The `cf_script_content` nodes an ERROR holds: a `<cfscript>` block the tag
- * grammar did not close. Only subtrees that hold an error are entered, so a
- * clean part of the tree costs nothing.
- */
-function unclosedScriptContents(root: SyntaxNode): SyntaxNode[] {
-  const found: SyntaxNode[] = [];
+/** End of the uninterrupted run of #expressions# beginning at start, before any attributes. */
+function adjacentHashes(text: string, start: number, limit: number, tagStarts?: readonly number[]): number {
+  let end = start;
+  for (const span of cfmlAdjacentRanges(text.slice(start, limit), tagStarts)) {
+    if (start + span.start !== end + 1) break;
+    end = start + span.end + 1;
+  }
+  return end;
+}
+
+/** The tag scanner stops at the first inner hash of x-#wrap(#inner()#)#.
+ * Give it just the outer delimiters. A damaged parse can swallow the closing
+ * name (and following methods), so look for both names before parsing. The
+ * scanner caps names at 64 characters plus a final #, at most 130 UTF-16 units.
+ * Edits are tentative until the grammar confirms the complete name tokens. */
+function maskPrefixedNames(source: string) {
+  const names = new Map<number, number>();
+  const checks: { startIndex: number; endIndex: number }[] = [];
+  if (!source.includes('#')) return { text: source, names, checks };
+  const parts: string[] = [];
+  let pos = 0;
+  for (const match of source.matchAll(/<\/?(?!cf)[\w:-][\w.:-]{0,62}(?=#)/gi)) {
+    const start = match.index + (match[0][1] === '/' ? 2 : 1);
+    const name = source.slice(start, start + 130).split(/[<>\r\n]/, 1)[0]!;
+    let end = match.index + match[0].length - start;
+    const first = checks.length;
+    for (const span of cfmlInterpolationRanges(name, [])) {
+      if (span.start !== end + 1) break;
+      checks.push({ startIndex: start + span.start, endIndex: start + span.end });
+      const body = name.slice(span.start, span.end);
+      if (body.includes('#')) {
+        parts.push(source.slice(pos, start + span.start), body.replace(/#/g, ' '));
+        pos = start + span.end;
+      }
+      end = span.end + 1;
+      while (/[\w:-]/.test(name.charAt(end))) end++;
+    }
+    if (pos > start) names.set(start, start + end);
+    else checks.length = first;
+  }
+  return { text: pos ? parts.join('') + source.slice(pos) : source, names, checks };
+}
+
+/** Never reinterpret strings, comments, or a mismatched or broken tag.
+ * Only a complete self-closing element or a pair can account for a mask. */
+function confirmedPrefixedNames(root: SyntaxNode, names: Map<number, number>, source: string): boolean {
+  if (root.hasError) return false;
+  let confirmed = 0;
+  for (const element of root.descendantsOfType('element')) {
+    const first = element.namedChild(0);
+    const open = first?.namedChild(0);
+    if (open?.type !== 'tag_name' || names.get(open.startIndex) !== open.endIndex) continue;
+    if (first?.type === 'self_closing_tag') {
+      confirmed++;
+    } else if (first?.type === 'start_tag') {
+      const last = element.namedChild(element.namedChildCount - 1);
+      const close = last?.namedChild(0);
+      if (last?.type !== 'end_tag' || close?.type !== 'tag_name' || names.get(close.startIndex) !== close.endIndex) return false;
+      const fold = (node: SyntaxNode) => source.slice(node.startIndex, node.endIndex).replace(/[a-z]/g, c => c.toUpperCase());
+      if (fold(open) !== fold(close)) return false;
+      confirmed += 2;
+    }
+  }
+  return confirmed === names.size;
+}
+
+interface TagErrors {
+  scripts: SyntaxNode[];
+  tails: [number, number][];
+  checks: { tail: number; startIndex: number; endIndex: number }[];
+}
+
+/** HTML nodes the recovery walk can reach without entering an intact subtree. */
+const HTML_TAG_NODES = new Set([
+  'element', 'script_element', 'style_element', 'start_tag', 'self_closing_tag', 'end_tag',
+]);
+
+// The grammar can attach </#...#> to a void element instead of the
+// enclosing dynamic tag. Only a real container blocks that outer pairing.
+const HTML_VOID_NAMES = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr',
+]);
+
+// Only a name beginning with # can start a dynamic pair. Skip the
+// extra wasm child lookups for <letter...> outside such a pair. Leave
+// whitespace, non-ASCII and unusual openings to the parsed tag.
+function startsWithStaticName(element: SyntaxNode, text: string): boolean {
+  const start = element.startIndex;
+  const first = text.charCodeAt(start + 1);
+  return text[start] === '<' && ((first >= 65 && first <= 90) || (first >= 97 && first <= 122));
+}
+
+function elementKind(element: SyntaxNode, text: string): 'dynamic' | 'void' | 'other' {
+  const tag = element.namedChild(0);
+  const name = tag?.namedChild(0);
+  if (tag?.type !== 'start_tag' || name?.type !== 'tag_name') return 'other';
+  if (name.namedChildCount && text[name.startIndex] === '#') return 'dynamic';
+  if (name.endIndex - name.startIndex > 6) return 'other';
+  const raw = text.slice(name.startIndex, name.endIndex);
+  // HTML folds ASCII case only. Unicode lowercasing also maps K to k.
+  return /^[A-Za-z]+$/.test(raw) && HTML_VOID_NAMES.has(raw.toLowerCase()) ? 'void' : 'other';
+}
+
+/** Only enter subtrees with errors. A lost script close and a split dynamic
+ * end tag both need the grammar to see a shorter token on its next parse. */
+function tagErrors(root: SyntaxNode, text: string): TagErrors {
+  const found: TagErrors = { scripts: [], tails: [], checks: [] };
+  // Bound each scan by the next parsed candidate. Even unterminated
+  // quotes cannot rescan a suffix once per damaged closing tag.
+  let pending = -1;
+  let literal = false;
+  let dynamicOpens = 0;
+  const outerOpens: { count: number; barrier: boolean }[] = [];
+  const tagStarts: number[] = [];
+  let firstHtmlTag = Infinity;
+  function finishTail(limit: number): void {
+    if (pending < 0 || pending >= limit) return;
+    const tail = adjacentHashes(text, pending, limit, tagStarts);
+    if (tail <= pending || !text.slice(tail, limit).trimStart().startsWith('>')) return;
+    if (literal) {
+      // Outside output the grammar reads only the first # as the name.
+      // Leave it to pair the tags, never blanking past a markup boundary.
+      if (!/[<>]/.test(text.slice(pending, tail))) found.tails.push([pending + 1, tail]);
+      return;
+    }
+    found.tails.push([pending, tail]);
+    // A missing # can turn ordinary text after > into an apparent string
+    // or comment. Before hiding intact markup, check the proposed code.
+    if (firstHtmlTag < tail || (tagStarts[0] ?? Infinity) < tail - pending) {
+      for (const span of cfmlAdjacentRanges(text.slice(pending, tail))) {
+        found.checks.push({ tail: pending, startIndex: pending + span.start, endIndex: pending + span.end });
+      }
+    }
+  }
   const cursor = root.walk();
   const parents: string[] = [];
   for (;;) {
     const node = cursor.currentNode;
-    if (node.type === 'cf_script_content' && parents[parents.length - 1] === 'ERROR') found.push(node);
+    // Only a <#...#> start can pair with a repaired </#...#>. A quoted
+    // argument in a prefixed name can itself look like a broken end tag.
+    if (node.type === 'start_tag' && text[node.startIndex + 1] === '#') dynamicOpens++;
+    if (node.type === 'end_tag' && text[node.startIndex + 2] === '#' && dynamicOpens) dynamicOpens--;
+    if (pending >= 0 && !node.hasError && node.startIndex >= pending) {
+      const kind = node.type;
+      if (kind.startsWith('cf_') && kind.endsWith('_tag')) {
+        tagStarts.push(node.startIndex - pending);
+      } else if (firstHtmlTag === Infinity && HTML_TAG_NODES.has(kind)) {
+        // A sequence like x<y>z can also parse as markup. Let the batch
+        // expression parse distinguish comparisons from live HTML.
+        firstHtmlTag = node.startIndex;
+      }
+    }
+    if (parents[parents.length - 1] === 'ERROR') {
+      if (node.type === 'cf_script_content') found.scripts.push(node);
+      // In </#a()##b()#> the grammar accepts #a()# in output and just
+      // # elsewhere. Check the complete run before hiding the remainder.
+      const split = node.type === 'hash_expression' && text[node.endIndex] === '#';
+      if (dynamicOpens && (split || node.type === 'hash_single') && text.slice(node.startIndex - 2, node.startIndex) === '</') {
+        dynamicOpens--;
+        finishTail(node.startIndex - 2);
+        tagStarts.length = 0;
+        firstHtmlTag = Infinity;
+        literal = node.type === 'hash_single';
+        pending = literal ? node.startIndex : node.endIndex;
+      }
+    }
     if (node.hasError && cursor.gotoFirstChild()) {
+      if (node.type === 'element') {
+        // A void element can take the close of a dynamic parent, shifting
+        // any further dynamic closes outward by one level.
+        const barrier = elementKind(node, text) === 'other';
+        outerOpens.push({ count: dynamicOpens, barrier });
+        if (barrier) dynamicOpens = 0;
+      }
       parents.push(node.type);
       continue;
     }
     while (!cursor.gotoNextSibling()) {
       if (!cursor.gotoParent()) {
         cursor.delete();
+        finishTail(text.length);
         return found;
       }
-      parents.pop();
+      if (parents.pop() === 'element') {
+        const { count, barrier } = outerOpens.pop()!;
+        dynamicOpens = barrier ? count : Math.min(count, dynamicOpens);
+      }
     }
   }
 }
@@ -133,10 +298,12 @@ export class CfmlExtractor {
   private errors: ExtractionError[] = [];
   private tagExpressions: TagExpression[] = [];
   private tagNameExpressions: TagExpression[] = [];
+  /** Unpaired dynamic starts in this walk. A real HTML container is a barrier. */
+  private dynamicStarts: (SyntaxNode | null)[] = [];
   private extractGrammar: ExtractGrammar;
   /**
    * `<cfscript>` bodies the tag grammar could not close, blanked for its parse
-   * (see closeUnclosedScriptBlocks): keyed by where the body ends (its
+   * (see repairTagErrors): keyed by where the body ends (its
    * `</cfscript>`), the body's own start and row in the file.
    */
   private blankedScriptBodies = new Map<number, { start: number; row: number }>();
@@ -233,7 +400,24 @@ export class CfmlExtractor {
 
     // Within the file's budget, as every indexing parse (#3274).
     const budgetMs = indexParseBudgetMs(this.source.length);
-    let tree = parseWithinBudget(parser, this.source, budgetMs);
+    const deadline = Date.now() + budgetMs;
+    const parse = (text: string) => {
+      const remaining = deadline - Date.now();
+      return remaining > 0 ? parseWithinBudget(parser, text, remaining) : null;
+    };
+    const { text, names, checks } = maskPrefixedNames(this.source);
+    let tree = parse(text);
+    // An opaque name can hide a dangling operator or a broken adjacent
+    // expression. Check all its spans together before trusting the new tree.
+    if (tree && names.size) {
+      if (confirmedPrefixedNames(tree.rootNode, names, this.source) &&
+          this.validTagNameExpressions(checks, deadline).every(Boolean)) {
+        this.tagText = text;
+      } else {
+        tree.delete();
+        tree = parse(this.source);
+      }
+    }
     if (!tree) {
       this.errors.push({
         message: parseTimeoutMessage(budgetMs),
@@ -248,7 +432,7 @@ export class CfmlExtractor {
       // close tag is walked once, as it was before tree-sitter-cfml 0.26.38.
       for (;;) {
         let warnings: ExtractionError[] = [];
-        if (tree.rootNode.hasError) ({ tree, warnings } = this.closeUnclosedScriptBlocks(parser, tree, budgetMs));
+        if (tree.rootNode.hasError) ({ tree, warnings } = this.repairTagErrors(parser, tree, budgetMs));
         this.startWalk(warnings);
         const fileNode = this.createFileNode();
         this.walkProgram(tree.rootNode, fileNode.id);
@@ -291,13 +475,32 @@ export class CfmlExtractor {
    * an ERROR is only warned about and a closed one is read as the tag grammar
    * read it.
    */
-  private closeUnclosedScriptBlocks(parser: Parser, first: Tree, budgetMs: number): { tree: Tree; warnings: ExtractionError[] } {
+  private repairTagErrors(parser: Parser, first: Tree, budgetMs: number): { tree: Tree; warnings: ExtractionError[] } {
     let tree = first;
     for (;;) {
-      const unclosed = unclosedScriptContents(tree.rootNode);
+      const errors = tagErrors(tree.rootNode, this.tagText);
+      const { scripts, checks } = errors;
+      let tails = errors.tails;
+      if (checks.length) {
+        const valid = this.validTagNameExpressions(checks);
+        const rejected = new Set(checks.filter((_, i) => !valid[i]).map((expr) => expr.tail));
+        tails = tails.filter(([start]) => !rejected.has(start));
+      }
       const left: SyntaxNode[] = [];
       let blanked = false;
-      for (const content of unclosed) {
+      // Blank all recovered tails in one pass. The first hash remains in
+      // the tree to pair the tags. The original text supplies every call.
+      if (tails.length && this.reparses < MAX_SCRIPT_REPARSES) {
+        const parts: string[] = [];
+        let pos = 0;
+        for (const [start, end] of tails) {
+          parts.push(this.tagText.slice(pos, start), this.tagText.slice(start, end).replace(/[^\r\n\u2028\u2029]/g, ' '));
+          pos = end;
+        }
+        this.tagText = parts.join('') + this.tagText.slice(pos);
+        blanked = true;
+      }
+      for (const content of scripts) {
         const close = this.reparses < MAX_SCRIPT_REPARSES ? indexOfIgnoreCase(this.source, '</cfscript', content.startIndex, this.source.length) : -1;
         if (close === -1 || content.endIndex <= close || this.blankedScriptBodies.has(close)) {
           left.push(content);
@@ -337,12 +540,13 @@ export class CfmlExtractor {
     this.errors = [...warnings];
     this.tagExpressions = [];
     this.tagNameExpressions = [];
+    this.dynamicStarts.length = 0;
     this.overrunScriptBodies = [];
   }
 
   /**
    * Whether a closed `<cfscript>` block's body ran over a close tag (see
-   * closeUnclosedScriptBlocks): it holds a textual `</cfscript` before its
+   * repairTagErrors): it holds a textual `</cfscript` before its
    * end, and the cfscript grammar's tree of the whole body has an error. Upstream's
    * #56 case, `</cfscript>` in a terminated string, parses clean and stays.
    * A body without one costs one search of its own text; the script parse
@@ -667,10 +871,16 @@ export class CfmlExtractor {
    * methods scoped under the component.
    */
   private delegateNestedTags(node: SyntaxNode, containerId: string, parentClassName?: string, declScope = false, hashContext = false): void {
+    const parentType = node.type;
+    const depth = this.dynamicStarts.length;
+    if (parentType === 'element' && (depth > 0 || !startsWithStaticName(node, this.tagText))) {
+      const kind = elementKind(node, this.tagText);
+      if (kind !== 'void') this.dynamicStarts.push(kind === 'dynamic' ? node.namedChild(0) : null);
+    }
     for (const child of node.namedChildren) {
       if (!child) continue;
       if (child.type === 'end_tag') {
-        if (node.type !== 'element') continue;
+        if (parentType !== 'element') continue;
         const close = child.namedChild(0);
         if (close?.type !== 'tag_name') continue;
         // A parsed hash_expression is live even when recovery lost the output setting.
@@ -679,8 +889,19 @@ export class CfmlExtractor {
         if (opaque && !hashContext) continue;
         const text = this.source.slice(close.startIndex, close.endIndex);
         if (opaque && !text.includes('#')) continue;
-        const open = node.namedChild(0)?.namedChild(0);
-        if (!open) continue;
+        // Use each opener once, even if the parser put this closing
+        // expression on a void child and left its parent implicitly closed.
+        const startTag = !opaque && text.startsWith('#') && this.dynamicStarts.at(-1)
+          ? this.dynamicStarts.pop() : node.namedChild(0);
+        const open = startTag?.namedChild(0);
+        if (!startTag || !open) continue;
+        if (!opaque && this.source[close.endIndex] === '#' && this.tagText[close.endIndex] === ' ') {
+          // The grammar reads the rest of the opening name as attributes.
+          // Stop at the first gap so a real attribute is never compared.
+          const end = adjacentHashes(this.source, open.endIndex, startTag.endIndex);
+          this.addTagNameExpressions(close, containerId, this.source.slice(open.startIndex, end), child.endIndex - 1);
+          continue;
+        }
         const opening = this.source.slice(open.startIndex, open.endIndex);
         if (opening === text) continue;
         if (opaque) {
@@ -688,55 +909,64 @@ export class CfmlExtractor {
           continue;
         }
       }
-      this.visitTag(child, node.type, containerId, parentClassName, declScope, hashContext);
+      this.visitTag(child, parentType, containerId, parentClassName, declScope, hashContext);
     }
+    if (this.dynamicStarts.length > depth) this.dynamicStarts.length = depth;
   }
 
   /** HTML pairs names ignoring case, but case inside an expression can change its value. */
-  private addTagNameExpressions(node: SyntaxNode, containerId: string, opening = ''): void {
+  private addTagNameExpressions(node: SyntaxNode, containerId: string, opening = '', end = node.endIndex): void {
     const start = node.startIndex;
-    const text = this.source.slice(start, node.endIndex);
+    const text = this.source.slice(start, end);
     if (!opening && !text.includes('#')) return;
-    const previous = opening ? cfmlInterpolationRanges(opening)[Symbol.iterator]() : undefined;
-    for (const span of cfmlInterpolationRanges(text)) {
+    // Compare both prefixed names with nested hashes grouped. Repaired
+    // closing names use the anchored grouping that found their boundary.
+    const masked = end === node.endIndex && this.tagText.slice(start, end) !== text;
+    const spans = end > node.endIndex ? cfmlAdjacentRanges
+      : masked ? (name: string) => cfmlInterpolationRanges(name, [])
+      : cfmlInterpolationRanges;
+    const previous = opening ? spans(opening)[Symbol.iterator]() : undefined;
+    for (const span of spans(text)) {
       const pair = previous?.next();
       if (pair && !pair.done && opening.slice(pair.value.start, pair.value.end) === text.slice(span.start, span.end)) continue;
-      this.tagNameExpressions.push({
+      // Masked names were already validated together before the tag walk.
+      (masked ? this.tagExpressions : this.tagNameExpressions).push({
         startIndex: start + span.start,
         endIndex: start + span.end,
-        row: node.startPosition.row,
-        column: node.startPosition.column + span.column,
+        row: node.startPosition.row + span.row,
+        column: (span.row === 0 ? node.startPosition.column : 0) + span.column,
         textColumn: 0,
         scopeId: containerId,
       });
     }
   }
 
-  /** Opaque names have no expression tree. Check them in one parse before
-   * mixing them with structural tags: recovery on a dangling operator can
-   * consume the next statement. Only accept an intact, exact wrapper. */
-  private validateTagNameExpressions(): void {
-    if (!this.tagNameExpressions.length) return;
+  /** Check proposed name expressions in one parse. A dangling operator
+   * can consume the next statement, so require an intact, exact wrapper. */
+  private validTagNameExpressions(expressions: { startIndex: number; endIndex: number }[], deadline?: number): boolean[] {
+    const valid = new Array<boolean>(expressions.length).fill(false);
     const parser = getParser('cfscript');
-    if (!parser) return;
+    if (!parser) return valid;
     const parts: string[] = [];
-    const candidates = new Map<number, TagExpression>();
+    const candidates = new Map<number, { index: number; end: number }>();
     let offset = 0;
-    for (const expr of this.tagNameExpressions) {
-      candidates.set(offset, expr);
+    for (const [index, expr] of expressions.entries()) {
+      candidates.set(offset, { index, end: offset + expr.endIndex - expr.startIndex + 2 });
       parts.push('(', this.source.slice(expr.startIndex, expr.endIndex), ');\n');
       offset += expr.endIndex - expr.startIndex + 4;
     }
-    const tree = parseWithinBudget(parser, parts.join(''), indexParseBudgetMs(offset));
-    if (!tree) return;
+    const text = parts.join('');
+    const remaining = deadline === undefined ? indexParseBudgetMs(offset) : deadline - Date.now();
+    const tree = remaining > 0 ? parseWithinBudget(parser, text, remaining) : null;
+    if (!tree) return valid;
     try {
       const pending = [tree.rootNode];
       while (pending.length) {
         const node = pending.pop()!;
         if (!node.hasError && (node.type === 'parenthesized_expression' || node.type === 'arguments')) {
           const expr = candidates.get(node.startIndex);
-          if (expr && node.endIndex - node.startIndex === expr.endIndex - expr.startIndex + 2) {
-            this.tagExpressions.push(expr);
+          if (expr && node.endIndex === expr.end) {
+            valid[expr.index] = true;
             continue;
           }
         }
@@ -745,6 +975,7 @@ export class CfmlExtractor {
     } finally {
       tree.delete();
     }
+    return valid;
   }
 
   /** Record an expression in tag markup, owned by `scopeId`, for extractTagExpressions. */
@@ -773,7 +1004,10 @@ export class CfmlExtractor {
    * one is part of its scope's code.
    */
   private extractTagExpressions(): void {
-    this.validateTagNameExpressions();
+    if (this.tagNameExpressions.length) {
+      const valid = this.validTagNameExpressions(this.tagNameExpressions);
+      for (const [i, expr] of this.tagNameExpressions.entries()) if (valid[i]) this.tagExpressions.push(expr);
+    }
     const exprs = this.tagExpressions;
     if (exprs.length === 0) return;
     exprs.sort((a, b) => a.startIndex - b.startIndex);
@@ -921,7 +1155,7 @@ export class CfmlExtractor {
     const content = scriptTag.namedChildren.find((c: SyntaxNode) => c.type === 'cf_script_content');
     if (!content) return;
 
-    // A body blanked for the tag grammar (closeUnclosedScriptBlocks) is read as written.
+    // A body blanked for the tag grammar (repairTagErrors) is read as written.
     const blanked = this.blankedScriptBodies.get(content.endIndex);
     if (!blanked && this.overrunChecks && this.reparses < MAX_SCRIPT_REPARSES) {
       const close = this.overrunClose(content);

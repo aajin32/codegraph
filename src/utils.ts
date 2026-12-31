@@ -34,6 +34,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { threadId } from 'worker_threads';
 import { readRegularFileSync } from './file-limits';
+import { FileLockTakenError } from './errors';
 
 // ============================================================
 // SECURITY UTILITIES
@@ -564,11 +565,16 @@ export class FileLock {
     const refusal = this.tryAcquire(0);
     if (refusal) {
       const who = refusal.state === 'held' && refusal.pid !== undefined ? ` (PID ${refusal.pid})` : '';
-      throw new Error(
+      throw new FileLockTakenError(
         `CodeGraph database is locked by another process${who}. ` +
         `If this is stale, run 'codegraph unlock' or delete ${this.lockPath}`
       );
     }
+  }
+
+  /** Check whether the lock appears held, without acquiring or clearing it. */
+  isHeld(): boolean {
+    return this.readHolder().state === 'held';
   }
 
   /** Null once the lock is ours; otherwise what kept us out. */

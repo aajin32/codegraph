@@ -66,9 +66,37 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Full status scans no longer report unchanged Shopify templates and section groups as removed when CodeGraph cannot read the theme marker.
+- ColdFusion now keeps calls inside nested SQL queries when arguments contain comments or quotes that match the SQL string.
+- Uninstall now finishes writing its report and error message to a pipe before exiting.
+- If `codegraph uninstall` stops with an error, it now lists the files it already changed and warns about settings it could not remove.
+- `codegraph uninstall` now warns when it cannot remove the last CodeGraph entry from GitHub Copilot CLI or an older Claude Code project configuration.
+- Uninstall now warns when it cannot delete a CodeGraph-only configuration file for Codex, Factory Droid or DeepSeek Harness.
+- Uninstall and OpenCode setup now warn when they can’t remove an old instructions file.
+- Cursor setup and uninstall now warn when an old rules file could not be deleted.
+- If setup stops while updating instructions or cleaning up old settings, CodeGraph now lists the files it already changed.
+- Kiro setup and removal now tell you when an old steering file could not be deleted.
+- If refreshing Claude Code fails partway through, `codegraph install --refresh` now lists the files already changed.
+- `codegraph uninit` now tells you when to try again even if a folder in the path is named `retry`.
+- MCP sessions can keep the index up to date when the shared daemon is unavailable and an unrelated process has reused the previous writer’s process ID.
+- A client waiting for a starting writer can now retry promptly if the writer exits and its process number is reused.
+- On macOS and Linux, CodeGraph can recognize when a process ID recorded in a writer or rebuild lock belongs to a different program.
+- MCP sessions wait for an active index rebuild before resuming live updates when their process ID was reused.
+- A busy CodeGraph daemon stays reachable when a stop or cleanup command times out waiting for it to respond.
+- On Windows, starting a direct MCP session or rebuilding an index now waits briefly if another program still has the previous session’s lock file open.
+- ColdFusion components keep their methods and calls when a prefixed tag name contains a nested interpolation.
+- `codegraph sync` waits briefly when an MCP server is updating the same project, so it can finish without a manual retry.
+- If an earlier setup left an incomplete database, `codegraph init` now explains how to recover instead of suggesting a sync.
+- When you run CodeGraph’s tests in a debug build, the Rust lookup check no longer reports a slowdown just because it had more lines to search.
+- ColdFusion components now keep their methods and calls when literal tag names contain hashes outside `<cfoutput>`.
+- ColdFusion components keep their methods and count matching calls only once when a dynamic tag wraps a void HTML element such as `<br>` or `<img>`.
+- ColdFusion tag names with adjacent expressions now show changed calls in the closing tag without repeating matching calls.
+- CodeGraph now finds methods after standalone Ruby heredocs whose long quoted Unicode markers close within the scanner’s lookahead limit.
+- Ruby heredocs with empty quoted markers in assignments and parenthesized calls no longer add spurious methods to search results.
 - ColdFusion caller searches now find functions used inside a query nested in another query’s SQL string.
 - ColdFusion callers now include calls inside SQL string interpolations and dynamic tag names.
 - CodeGraph now finds calls in Ruby heredocs when a literal `#` separates two interpolations.
+- Ruby indexing now recovers methods and calls after simple quoted-string appends to local variables written with `<<`.
 - CodeGraph now leaves the index locked when it can't tell whether another process is still writing to it.
 - Ruby heredocs with quoted markers that start with a space or tab now close correctly, so methods and calls after them are indexed.
 - Ruby files with heredocs opened inside another heredoc's interpolation now retain the methods and calls that follow them.
@@ -103,6 +131,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `codegraph index` preserves an existing database when it cannot verify the database or another process is writing to it.
 - Sync restores inferred call links when temporarily unreadable source files become readable again.
 - Sync preserves existing symbols when it cannot inspect files or directories because of permissions and reports which paths need attention.
+- In projects without Git, `codegraph status` keeps temporarily inaccessible source files out of its list of removals.
 - Sync keeps untracked files and their call links in the index when directory permissions prevent Git from listing them.
 - Sync keeps JavaScript and TypeScript calls linked to their definitions while the calling file is temporarily unreadable and refreshes those links when access returns.
 - Sync updates unchanged Shopify JSON templates and section groups when a theme marker is added or removed.
@@ -112,6 +141,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Checking MCP status during an index rebuild no longer interrupts the rebuild.
 - `codegraph uninit` now refuses to remove a parent project's index when a nested index is being rebuilt or the selected index changes.
 - When you enable CodeGraph permissions or the prompt hook for Claude Code, the installer now saves a copy of your settings before replacing malformed values.
+- When Claude Code setup stops on a filesystem error, `codegraph install` now lists the files it already changed.
 - Refreshing agent settings now continues with other agents when one configuration cannot be read.
 - The installer now leaves agent settings intact and names the affected file when it cannot read the settings.
 - The installer now reports a partial Claude Code setup when it changes some files but cannot finish configuring the agent.

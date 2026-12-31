@@ -26,6 +26,7 @@ import * as os from 'os';
 import {
   AgentTarget,
   DetectionResult,
+  FileTrackingOptions,
   InstallOptions,
   Location,
   WriteResult,
@@ -43,6 +44,7 @@ import {
   removeMarkedSection,
   sameConfigDestination,
   writeJsonFile,
+  writeWithFileTracking,
   upsertInstructionsEntry,
 } from './shared';
 import { hasCodegraphServer, preflightStrictServerRemoval, removeStrictCodegraphServer, upsertStrictCodegraphServer } from './json-config';
@@ -140,7 +142,7 @@ class ClaudeCodeTarget implements AgentTarget {
       // (one dead) MCP configs.
       if (loc === 'local') {
         const migrated = cleanupLegacyLocalMcp();
-        if (migrated) files.push(migrated);
+        if (migrated?.action === 'removed') files.push(migrated);
       }
 
       // 2. Permissions and hooks share a settings file and are written together.
@@ -153,11 +155,30 @@ class ClaudeCodeTarget implements AgentTarget {
       // pointers there. Upsert self-heals a stale pre-#529 long block.
       files.push(upsertInstructionsEntry(instructionsPath(loc)));
     } catch (err) {
-      if (err instanceof ConfigNotEditableError) {
-        const changedFiles = files.filter(({ action }) =>
-          action === 'created' || action === 'updated' || action === 'removed',
-        );
-        if (changedFiles.length > 0) err.changedFiles = changedFiles;
+      const changedFiles = files.filter(({ action }) =>
+        action === 'created' || action === 'updated' || action === 'removed',
+      );
+      if (changedFiles.length > 0) {
+        if (err instanceof ConfigNotEditableError) {
+          err.changedFiles = changedFiles;
+        } else {
+          // Settings reports individual permissions and hook actions for one atomic write.
+          const settings = settingsJsonPath(loc);
+          const settingsChanges = changedFiles.filter((file) => file.path === settings);
+          const legacy = loc === 'local' ? legacyLocalMcpPath() : undefined;
+          const completed = changedFiles.filter((file) => file.path !== settings).map((file) => {
+            // Migration can remove a server entry while preserving the legacy file.
+            if (file.path === legacy && file.action === 'removed' && fs.existsSync(file.path)) {
+              return { path: file.path, action: 'updated' as const };
+            }
+            return file;
+          });
+          if (settingsChanges.length > 0) {
+            const created = settingsChanges.some((file) => file.action === 'created');
+            completed.push({ path: settings, action: created ? 'created' : 'updated' });
+          }
+          opts.reportCompletedChanges?.(completed);
+        }
       }
       throw err;
     }
@@ -165,64 +186,62 @@ class ClaudeCodeTarget implements AgentTarget {
     return { files };
   }
 
-  uninstall(loc: Location): WriteResult {
-    const files: WriteResult['files'] = [];
+  uninstall(loc: Location, opts: FileTrackingOptions = {}): WriteResult {
+    return writeWithFileTracking(opts, (files) => {
+      // 1. MCP server entry
+      const mcpPath = mcpJsonPath(loc);
+      const sweepLegacy = loc === 'local' && !sameConfigDestination(mcpPath, legacyLocalMcpPath());
+      if (sweepLegacy) preflightStrictServerRemoval(legacyLocalMcpPath());
+      files.push(removeStrictCodegraphServer(mcpPath));
 
-    // 1. MCP server entry
-    const mcpPath = mcpJsonPath(loc);
-    const sweepLegacy = loc === 'local' && !sameConfigDestination(mcpPath, legacyLocalMcpPath());
-    if (sweepLegacy) preflightStrictServerRemoval(legacyLocalMcpPath());
-    files.push(removeStrictCodegraphServer(mcpPath));
+      // 1b. Also strip the codegraph entry from a legacy ./.claude.json
+      // so uninstall fully reverses a pre-#207 local install.
+      // Recheck after replacement. Two names for the same file can now
+      // point at different files, with the old server still in the second.
+      if (loc === 'local') {
+        const migrated = cleanupLegacyLocalMcp();
+        if (migrated) files.push(migrated);
+      }
 
-    // 1b. Also strip the codegraph entry from a legacy ./.claude.json
-    // so uninstall fully reverses a pre-#207 local install.
-    // Recheck after replacement. Two names for the same file can now
-    // point at different files, with the old server still in the second.
-    if (loc === 'local') {
-      const migrated = cleanupLegacyLocalMcp();
-      if (migrated) files.push(migrated);
-    }
-
-    // 2. Permissions
-    const settingsPath = settingsJsonPath(loc);
-    const settings = readJsonFile(settingsPath);
-    if (Array.isArray(settings.permissions?.allow)) {
-      const before = settings.permissions.allow.length;
-      settings.permissions.allow = settings.permissions.allow.filter(
-        (p: string) => !p.startsWith('mcp__codegraph__'),
-      );
-      if (settings.permissions.allow.length !== before) {
-        if (settings.permissions.allow.length === 0) {
-          delete settings.permissions.allow;
+      // 2. Permissions
+      const settingsPath = settingsJsonPath(loc);
+      const settings = readJsonFile(settingsPath);
+      if (Array.isArray(settings.permissions?.allow)) {
+        const before = settings.permissions.allow.length;
+        settings.permissions.allow = settings.permissions.allow.filter(
+          (p: string) => !p.startsWith('mcp__codegraph__'),
+        );
+        if (settings.permissions.allow.length !== before) {
+          if (settings.permissions.allow.length === 0) {
+            delete settings.permissions.allow;
+          }
+          if (Object.keys(settings.permissions).length === 0) {
+            delete settings.permissions;
+          }
+          writeJsonFile(settingsPath, settings);
+          files.push({ path: settingsPath, action: 'removed' });
+        } else {
+          files.push({ path: settingsPath, action: 'not-found' });
         }
-        if (Object.keys(settings.permissions).length === 0) {
-          delete settings.permissions;
-        }
-        writeJsonFile(settingsPath, settings);
-        files.push({ path: settingsPath, action: 'removed' });
       } else {
         files.push({ path: settingsPath, action: 'not-found' });
       }
-    } else {
-      files.push({ path: settingsPath, action: 'not-found' });
-    }
 
-    // 2b. Strip any stale auto-sync hooks a pre-0.8 install left in
-    // settings.json. The hook-cleanup step was lost when the installer
-    // moved to the per-target architecture; restoring it here means
-    // uninstall — and the npm `preuninstall` hook that drives it — fully
-    // reverses a legacy install.
-    const hookCleanup = cleanupLegacyHooks(loc);
-    if (hookCleanup.action === 'removed') files.push(hookCleanup);
+      // 2b. Strip any stale auto-sync hooks a pre-0.8 install left in
+      // settings.json. The hook-cleanup step was lost when the installer
+      // moved to the per-target architecture; restoring it here means
+      // uninstall — and the npm `preuninstall` hook that drives it — fully
+      // reverses a legacy install.
+      const hookCleanup = cleanupLegacyHooks(loc);
+      if (hookCleanup.action === 'removed') files.push(hookCleanup);
 
-    // 2c. Remove the front-load prompt hook this installer may have written.
-    const promptHookCleanup = removePromptHookEntry(loc);
-    if (promptHookCleanup.action === 'removed') files.push(promptHookCleanup);
+      // 2c. Remove the front-load prompt hook this installer may have written.
+      const promptHookCleanup = removePromptHookEntry(loc);
+      if (promptHookCleanup.action === 'removed') files.push(promptHookCleanup);
 
-    // 3. Instructions — strip the legacy CodeGraph block if present.
-    files.push(removeInstructionsEntry(loc));
-
-    return { files };
+      // 3. Instructions — strip the legacy CodeGraph block if present.
+      files.push(removeInstructionsEntry(loc));
+    });
   }
 
   printConfig(loc: Location): string {
@@ -260,7 +279,7 @@ function cleanupLegacyLocalMcp(): WriteResult['files'][number] | null {
   const legacy = legacyLocalMcpPath();
   if (sameConfigDestination(mcpJsonPath('local'), legacy)) return null;
   const result = removeStrictCodegraphServer(legacy, true);
-  return result.action === 'removed' ? result : null;
+  return result.action === 'not-found' ? null : result;
 }
 
 /**

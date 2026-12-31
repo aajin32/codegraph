@@ -60,11 +60,12 @@ import { execSync } from 'child_process';
 import {
   AgentTarget,
   DetectionResult,
+  FileTrackingOptions,
   InstallOptions,
   Location,
   WriteResult,
 } from './types';
-import { sameConfigDestination } from './shared';
+import { writeWithFileTracking, sameConfigDestination } from './shared';
 import { hasCodegraphServer, preflightStrictServerRemoval, removeStrictCodegraphServer, upsertStrictCodegraphServer } from './json-config';
 
 function unifiedConfigDir(): string {
@@ -180,50 +181,46 @@ class AntigravityTarget implements AgentTarget {
     return { installed, alreadyConfigured, configPath: file };
   }
 
-  install(loc: Location, _opts: InstallOptions): WriteResult {
+  install(loc: Location, opts: InstallOptions): WriteResult {
     if (loc !== 'global') {
       return {
         files: [],
         notes: ['Antigravity IDE has no project-local config — re-run with --location=global.'],
       };
     }
-    const files: WriteResult['files'] = [];
-    files.push(writeMcpEntry());
-    // If the user originally installed on the legacy path and Antigravity
-    // has since migrated, strip the stale legacy entry so they don't
-    // wind up with two competing codegraph configs.
-    const legacyCleanup = cleanupLegacyEntry();
-    if (legacyCleanup) files.push(legacyCleanup);
-    return {
-      files,
-      notes: ['Restart Antigravity for MCP changes to take effect.'],
-    };
+    return writeWithFileTracking(opts, (files) => {
+      files.push(writeMcpEntry());
+      // If the user originally installed on the legacy path and Antigravity
+      // has since migrated, strip the stale legacy entry so they don't
+      // wind up with two competing codegraph configs.
+      const legacyCleanup = cleanupLegacyEntry();
+      if (legacyCleanup) files.push(legacyCleanup);
+      return ['Restart Antigravity for MCP changes to take effect.'];
+    });
   }
 
-  uninstall(loc: Location): WriteResult {
+  uninstall(loc: Location, opts: FileTrackingOptions = {}): WriteResult {
     if (loc !== 'global') return { files: [] };
-    const files: WriteResult['files'] = [];
+    return writeWithFileTracking(opts, (files) => {
+      // Remove from the preferred path.
+      const preferred = preferredMcpConfigPath();
 
-    // Remove from the preferred path.
-    const preferred = preferredMcpConfigPath();
-
-    // Also sweep the OTHER path (legacy when preferred is unified, and
-    // vice versa) — handles the migration-half-state case where codegraph
-    // got written to one file but Antigravity now reads from the other.
-    const other = preferred === unifiedMcpConfigPath()
-      ? legacyMcpConfigPath()
-      : unifiedMcpConfigPath();
-    const aliased = sameConfigDestination(preferred, other);
-    if (!aliased) preflightStrictServerRemoval(other);
-    files.push(removeStrictCodegraphServer(preferred));
-    if (!sameConfigDestination(preferred, other)) {
-      const otherResult = removeStrictCodegraphServer(other);
-      // Only surface the secondary file if we actually touched it —
-      // a `not-found` on a file the user never had is noise.
-      if (otherResult.action === 'removed') files.push(otherResult);
-    }
-
-    return { files };
+      // Also sweep the OTHER path (legacy when preferred is unified, and
+      // vice versa) — handles the migration-half-state case where codegraph
+      // got written to one file but Antigravity now reads from the other.
+      const other = preferred === unifiedMcpConfigPath()
+        ? legacyMcpConfigPath()
+        : unifiedMcpConfigPath();
+      const aliased = sameConfigDestination(preferred, other);
+      if (!aliased) preflightStrictServerRemoval(other);
+      files.push(removeStrictCodegraphServer(preferred));
+      if (!sameConfigDestination(preferred, other)) {
+        const otherResult = removeStrictCodegraphServer(other);
+        // Only surface the secondary file if we actually touched it —
+        // a `not-found` on a file the user never had is noise.
+        if (otherResult.action === 'removed') files.push(otherResult);
+      }
+    });
   }
 
   printConfig(loc: Location): string {

@@ -266,7 +266,13 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
     }
     let result: WriteResult;
     try {
-      result = target.install(location, { autoAllow, promptHook });
+      result = target.install(location, {
+        autoAllow,
+        promptHook,
+        reportCompletedChanges(files) {
+          for (const file of files) logInstalledFile(target.displayName, file);
+        },
+      });
     } catch (err) {
       // One agent's config that can't be edited must not cost the others their
       // install. Any other failure still ends the run.
@@ -388,7 +394,7 @@ export interface UninstallReport {
   status: UninstallStatus;
   /** Absolute paths we actually edited/removed (action === 'removed'). */
   removedPaths: string[];
-  /** Verbatim notes from the target (rare for uninstall). */
+  /** Notes about config or instructions left in place (rare for uninstall). */
   notes: string[];
 }
 
@@ -399,41 +405,84 @@ export interface UninstallReport {
  *
  * Each target's `uninstall()` is already safe to call when nothing was
  * installed (it returns `not-found` actions), so this is safe to run
- * across every target unconditionally.
+ * across every target unconditionally. On fatal errors, report completed
+ * removals and warnings before rethrowing the original failure.
  */
 export function uninstallTargets(
   targets: readonly AgentTarget[],
   location: Location,
+  reportBeforeFailure?: (displayName: string, removedPaths: string[], notes: string[]) => void,
 ): UninstallReport[] {
-  return targets.map((target) => {
+  const reports: UninstallReport[] = [];
+  const reportsBeforeFailure: Pick<UninstallReport, 'displayName' | 'removedPaths' | 'notes'>[] = [];
+  for (const target of targets) {
     if (!target.supportsLocation(location)) {
       const only: Location = location === 'local' ? 'global' : 'local';
-      return {
+      reports.push({
         id: target.id,
         displayName: target.displayName,
-        status: 'unsupported' as const,
+        status: 'unsupported',
         removedPaths: [],
         notes: [`no ${location} config — this agent is ${only}-only`],
-      };
+      });
+      continue;
     }
     let result: WriteResult;
+    let progress: WriteResult | undefined;
     try {
-      result = target.uninstall(location);
+      result = target.uninstall(location, {
+        reportUninstallProgress(completed) {
+          progress = completed;
+        },
+      });
     } catch (error) {
-      if (!(error instanceof AmbiguousConfigPathError)) throw error;
-      result = { files: [], notes: [error.message] };
+      const partialResult: WriteResult = progress ?? {
+        files: error instanceof ConfigNotEditableError ? error.changedFiles ?? [] : [],
+      };
+      if (!(error instanceof AmbiguousConfigPathError)) {
+        if (reportBeforeFailure) {
+          for (const report of reportsBeforeFailure) {
+            reportBeforeFailure(report.displayName, report.removedPaths, report.notes);
+          }
+          const { removedPaths, notes } = uninstallDetails(partialResult);
+          reportBeforeFailure(target.displayName, removedPaths, notes);
+        }
+        throw error;
+      }
+      result = { files: partialResult.files, notes: [...(partialResult.notes ?? []), error.message] };
+      progress = undefined;
     }
-    const removedPaths = result.files
-      .filter((f) => f.action === 'removed')
-      .map((f) => f.path);
-    return {
+    const { removedPaths, notes } = uninstallDetails(result);
+    const report: UninstallReport = {
       id: target.id,
       displayName: target.displayName,
-      status: removedPaths.length > 0 ? ('removed' as const) : ('not-configured' as const),
+      status: removedPaths.length > 0 ? 'removed' : 'not-configured',
       removedPaths,
-      notes: result.notes ?? [],
+      notes,
     };
-  });
+    reports.push(report);
+    if (reportBeforeFailure) {
+      reportsBeforeFailure.push(progress
+        ? { displayName: target.displayName, ...uninstallDetails(progress) }
+        : report);
+    }
+  }
+  return reports;
+}
+
+function uninstallDetails(result: WriteResult): Pick<UninstallReport, 'removedPaths' | 'notes'> {
+  const removedPaths: string[] = [];
+  const notes = [...(result.notes ?? [])];
+  for (const file of result.files) {
+    if (file.action === 'removed') removedPaths.push(file.path);
+    if (file.action === 'remove-failed') {
+      notes.push(`Could not remove CodeGraph instructions from ${file.path}. Remove the CodeGraph section there or check permissions and retry \`codegraph uninstall\`.`);
+    }
+    if (file.action === 'config-remove-failed') {
+      notes.push(`Could not remove CodeGraph from ${file.path}. Remove the CodeGraph entry there or check its directory permissions and retry \`codegraph uninstall\`.`);
+    }
+  }
+  return { removedPaths, notes };
 }
 
 export type RefreshStatus = 'refreshed' | 'unchanged' | 'not-configured' | 'unsupported' | 'failed';
@@ -442,8 +491,8 @@ export type RefreshStatus = 'refreshed' | 'unchanged' | 'not-configured' | 'unsu
  * Per-target outcome of a refresh sweep. `refreshed` means at least one
  * filesystem entry was created, updated, or removed; `unchanged` means the target was
  * already current (every write reported byte-identical). A `failed` report
- * explains why detection or installation threw. The other two statuses
- * mirror `UninstallStatus`.
+ * explains why detection or installation threw and includes any completed
+ * changes reported by the target. The other two statuses mirror `UninstallStatus`.
  */
 export interface RefreshReport {
   id: TargetId;
@@ -465,6 +514,12 @@ export function promptHookQuestion(targets: readonly AgentTarget[]): string | nu
   if (names.length === 0) return null;
   const where = names.length === 1 ? `${names[0]} only` : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
   return `Front-load CodeGraph on “how / where / trace” prompts? Auto-injects structural context so answers need fewer steps (adds a moment to those prompts; ${where}).`;
+}
+
+function changedFilePaths(files: WriteResult['files']): string[] {
+  return files
+    .filter((file) => file.action === 'created' || file.action === 'updated' || file.action === 'removed')
+    .map((file) => file.path);
 }
 
 /**
@@ -508,20 +563,28 @@ export function refreshTargets(
       return { ...base, status: 'unsupported' as const, changedPaths: [] };
     }
     let result: WriteResult;
+    const completedChanges: WriteResult['files'] = [];
     try {
       if (noProjectHere || !target.detect(location).alreadyConfigured) {
         return { ...base, status: 'not-configured' as const, changedPaths: [] };
       }
-      result = target.install(location, { autoAllow: false, promptHook: undefined });
+      result = target.install(location, {
+        autoAllow: false,
+        promptHook: undefined,
+        reportCompletedChanges(files) {
+          completedChanges.push(...files);
+        },
+      });
     } catch (err) {
       // An agent's file that can't be read or written must not stop the
       // rest of the sweep `codegraph upgrade` runs.
+      if (err instanceof ConfigNotEditableError && err.changedFiles) {
+        completedChanges.push(...err.changedFiles);
+      }
       const error = err instanceof Error ? err.message : String(err);
-      return { ...base, status: 'failed' as const, changedPaths: [], error };
+      return { ...base, status: 'failed' as const, changedPaths: changedFilePaths(completedChanges), error };
     }
-    const changedPaths = result.files
-      .filter((f) => f.action === 'created' || f.action === 'updated' || f.action === 'removed')
-      .map((f) => f.path);
+    const changedPaths = changedFilePaths(result.files);
     return {
       ...base,
       status: changedPaths.length > 0 ? ('refreshed' as const) : ('unchanged' as const),
@@ -587,23 +650,27 @@ export async function runUninstaller(opts: RunUninstallerOptions): Promise<void>
   }
 
   // Step 3: sweep + per-agent feedback.
-  const reports = uninstallTargets(targets, location);
+  function logUninstallDetails(displayName: string, removedPaths: Iterable<string>, notes: readonly string[]): void {
+    for (const file of removedPaths) {
+      clack.log.success(`${displayName}: removed ${tildify(file)}`);
+    }
+    for (const note of notes) clack.log.warn(`${displayName}: ${note}`);
+  }
+
+  const reports = uninstallTargets(targets, location, (displayName, removedPaths, notes) => {
+    logUninstallDetails(displayName, new Set(removedPaths), notes);
+  });
   const removed = reports.filter((r) => r.status === 'removed');
 
   for (const r of reports) {
-    if (r.status === 'removed') {
-      for (const p of r.removedPaths) {
-        clack.log.success(`${r.displayName}: removed ${tildify(p)}`);
-      }
-    } else if (r.status === 'not-configured') {
-      clack.log.info(r.notes.length > 0 ? `${r.displayName}: nothing removed` : `${r.displayName}: not configured — nothing to remove`);
-    } else {
+    if (r.status === 'unsupported') {
       clack.log.info(`${r.displayName}: skipped — ${r.notes[0] ?? 'unsupported location'}`);
       continue;
     }
-    // What a target couldn't remove on its own (e.g. a Codex entry inside
-    // an inline table, #2562).
-    for (const note of r.notes) clack.log.warn(`${r.displayName}: ${note}`);
+    if (r.status === 'not-configured') {
+      clack.log.info(r.notes.length > 0 ? `${r.displayName}: nothing removed` : `${r.displayName}: not configured — nothing to remove`);
+    }
+    logUninstallDetails(r.displayName, r.removedPaths, r.notes);
   }
 
   // Step 4: for local uninstall, the index dir is separate — point at
@@ -674,10 +741,9 @@ export async function runUninstaller(opts: RunUninstallerOptions): Promise<void>
 }
 
 /**
- * The closing line of an uninstall. An agent with a note is one whose config
- * still has CodeGraph's server in it: the target couldn't take it out, and the
- * note, printed above, says how to. So it doesn't count as removed, whatever
- * else of its was (opencode's AGENTS.md block, say).
+ * The closing line of an uninstall. An agent with a note still has a
+ * CodeGraph entry in its config or instructions. The note explains how to
+ * remove the leftover entry, so the agent doesn't count as fully removed.
  */
 export function uninstallSummary(
   reports: readonly UninstallReport[],

@@ -200,15 +200,16 @@ fn main() {
     // restored, and the process aborts. Local changes match Unicode end words
     // and read nested heredocs before the enclosing body resumes. Plain quoted
     // markers preserve leading whitespace. Literal hashes do not hide the
-    // following interpolation. The patch is
-    // docs/grammars/tree-sitter-ruby.patch, and
+    // following interpolation. Empty quoted markers close on blank lines.
+    // Bounded lookahead verifies oversized standalone Unicode markers.
+    // The patch is docs/grammars/tree-sitter-ruby.patch, and
     // src/extraction/wasm/tree-sitter-ruby.wasm is built from the same files
     // (docs/grammars/tree-sitter-ruby.md). parser.c and tree_sitter/ are the
     // tarball's, unchanged (ABI 14):
     //   parser.c  4ce468358b6f4e25a35c8cf6bc0eaf60665bc22d602f8c939323c2347255cd15
     //   scanner.c e7a6196d6e78bf4c6728502e924c867dee5d851c6253e43fcdb8ba169009bc58 (0.23.1's)
     //   scanner.c 88c1c036d5af7c22a1bc9cc5e50411d414ac9624afed676d42957c566ac4083d (ad907a69's)
-    //   scanner.c eb3994010f2cd283059880bdcb8f70099a9852b180f187fdc3148d5dfbadd75c (as vendored)
+    //   scanner.c 45a1a8aa17c01b98be4f02659e058707817d025775c6ad7b65f05f3b81ffa4cd (as vendored)
     // Flags crib the tarball's own bindings/rust/build.rs (c11,
     // -Wno-unused-value). parser.c is ~15 MB.
     let mut ruby = c_build();
