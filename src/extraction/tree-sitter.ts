@@ -4,7 +4,7 @@
  * Handles parsing source code and extracting structural information.
  */
 
-import { Node as SyntaxNode, Tree } from 'web-tree-sitter';
+import { Node as SyntaxNode, Tree, type Parser } from 'web-tree-sitter';
 import * as path from 'path';
 import {
   Language,
@@ -25,7 +25,9 @@ import { stripCppTemplateArgs, isCppConstructorDeclaration, cAliasTypeNames, cDe
 import { NestedIntervals, scanCppBraceScopes, type CppBraceScopes } from './languages/cpp-brace-scopes';
 import { appendCppMacroMethods } from './languages/cpp-macro-methods';
 import {
-  findRubyQuotedAppend, mayHaveRubyQuotedAppend, rubyQuotedAppendIsShift, RUBY_QUOTED_APPEND_RETRIES,
+  findRubyQuotedAppend, mayHaveRubyQuotedAppend, rubyQuotedAppendInRootError, rubyQuotedAppendIsShift,
+  RUBY_QUOTED_APPEND_RETRIES,
+  RubyBlockParameters, rubyHeredocBindings,
 } from './languages/ruby';
 import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
 import { rustDeclaredExpressionMacros, rustMacroArgRefs } from './languages/rust-macro-calls';
@@ -44,7 +46,10 @@ import { PASCAL_SYSTEM_NAMES } from './languages/pascal-system';
 import { VueExtractor } from './vue-extractor';
 import { MyBatisExtractor } from './mybatis-extractor';
 import { CfmlExtractor } from './cfml-extractor';
-import { cfmlQueryExpressions, maskCfmlQueryCommentHashes } from './cfml-interpolation';
+import {
+  applyCfmlQueryMasks, cfmlQueryExpressions, mergeCfmlQueryMasks, opaqueCfmlQuerySource, planCfmlQueryMasks,
+  type CfmlOpaqueQuery, type CfmlQueryDispute,
+} from './cfml-interpolation';
 import { extractObjcpp } from './objcpp-extractor';
 import { tryKernelExtract, takeDeferredPreParse } from './kernel';
 import { kernelMintedCppMacroMethods } from './kernel';
@@ -927,7 +932,9 @@ interface PascalRoutineCandidate {
 type PendingVisit =
   | null // Leave the function scope after its queued body.
   | { node: SyntaxNode; parent?: SyntaxNode }
-  | { node: SyntaxNode; body: SyntaxNode; specs: SyntaxNode[] };
+  | { node: SyntaxNode; body: SyntaxNode; specs: SyntaxNode[] }
+  | { leaveScope: () => void }
+  | { node: SyntaxNode; rubySingleton: RubySingletonParts; queueBody: QueueFunctionBody };
 
 function pushChildren(pending: PendingVisit[], parent: SyntaxNode, children: SyntaxNode[]): void {
   // Carry parents forward because reading node.parent walks from the tree root.
@@ -938,7 +945,226 @@ function pushChildren(pending: PendingVisit[], parent: SyntaxNode, children: Syn
   }
 }
 
-type QueueFunctionBody = (body: SyntaxNode, defaults: readonly SyntaxNode[]) => void;
+type QueueFunctionBody = (body: SyntaxNode | null, defaults: readonly SyntaxNode[]) => void;
+
+interface RubyReceiver {
+  definition: SyntaxNode;
+  end: number;
+  visible: boolean;
+}
+
+interface RubyHeredocs {
+  openers: Map<number, number>;
+  receiverBodies: Map<number, SyntaxNode[]>;
+  relocatedDefaults: Map<number, { body: SyntaxNode; walkCalls: boolean }[]>;
+  // A scoped body is skipped at its original position. Its flag says whether
+  // visiting its children there would activate the file-wide heredoc walk.
+  scopedBodies?: Map<number, boolean>;
+  bodiesByOpener: Map<number, SyntaxNode>;
+  relocatedBodies: Set<number>;
+  singletonValueChildren: Map<number, SyntaxNode[]>;
+}
+
+interface RubySingletonParts {
+  enclosing: SyntaxNode[];
+  defaults: SyntaxNode[];
+  movedHeredocs: readonly SyntaxNode[];
+}
+
+/** Match Ruby's FIFO openers, with interpolation heredocs queued inside their parent body. */
+function rubyHeredocs(root: SyntaxNode, source: string): RubyHeredocs {
+  const openers = new Map<number, number>();
+  const receiverBodies = new Map<number, SyntaxNode[]>();
+  const relocatedDefaults: RubyHeredocs['relocatedDefaults'] = new Map();
+  const bodiesByOpener = new Map<number, SyntaxNode>();
+  const relocatedBodies = new Set<number>();
+  const singletonValueChildren = new Map<number, SyntaxNode[]>();
+  // The outermost method stays the same across nested siblings, even after
+  // several defs end. An ordinary header has an outer method but no call scope.
+  type MethodContext = { outer?: number; singletonPart?: number; scope?: SyntaxNode };
+  type WalkScope = 'file' | 'class' | 'method' | 'header' | 'omitted';
+  type HeredocSite = {
+    node: SyntaxNode;
+    context: MethodContext;
+    walk: WalkScope;
+    outsideMethod: boolean;
+    receiver?: RubyReceiver;
+    // The indexed declaration whose default the call walk skips.
+    skippedDefault?: SyntaxNode;
+    // The hidden singleton whose own reads are excluded by an enclosing singleton.
+    hiddenSingleton?: number;
+  };
+  const outside: MethodContext = {};
+  const pending: ((HeredocSite & { parentId?: number }) | null)[] = [
+    { node: root, context: outside, walk: 'file', outsideMethod: true },
+  ];
+  const levels = [{ openers: [] as HeredocSite[], next: 0, valuesOnly: false }];
+  while (pending.length > 0) {
+    const step = pending.pop();
+    if (!step) {
+      levels.pop();
+      continue;
+    }
+    const { node, parentId, receiver } = step;
+    let context = step.context;
+    let walk = step.walk;
+    let outsideMethod = step.outsideMethod;
+    let hiddenSingleton = step.hiddenSingleton;
+    const level = levels[levels.length - 1]!;
+    let valuesOnly = level.valuesOnly;
+    const children = node.namedChildren;
+    const kind = node.type;
+    if (kind === 'heredoc_beginning') {
+      level.openers.push(step);
+    } else if (kind === 'heredoc_body') {
+      const opener = level.openers[level.next];
+      if (opener) {
+        openers.set(node.id, opener.node.startIndex);
+        level.next++;
+        // Interpolations walk with the opener, even if the parser put the body
+        // outside that scope. Use it when matching heredocs nested in the body.
+        const openerScope = opener.context.scope;
+        if (openerScope) context = opener.context;
+        outsideMethod = opener.outsideMethod;
+        hiddenSingleton = opener.hiddenSingleton;
+        // The parser can place the receiver's heredoc deep in the parameters
+        // or body. Direct children are classified by their opener at the def.
+        const owner = opener.receiver;
+        const bodyEnd = node.endIndex;
+        if (valuesOnly) {
+          // The call walk never enters this interpolation. For singleton
+          // readers, follow its inner heredocs from their openers so a
+          // detached default stays separate from a detached receiver.
+          singletonValueChildren.set(opener.node.id, children);
+          singletonValueChildren.set(node.id, []);
+        } else if (owner?.visible && bodyEnd > owner.end && bodyEnd <= owner.definition.endIndex) {
+          if (node.startIndex >= owner.end && parentId !== owner.definition.id) {
+            const id = owner.definition.id;
+            const bodies = receiverBodies.get(id);
+            if (bodies) bodies.push(node);
+            else receiverBodies.set(id, [node]);
+          }
+        } else {
+          // The value walk reads ordinary headers. Follow the opener whenever
+          // a nested singleton separates it from its body, including receivers.
+          const skipped = opener.skippedDefault;
+          const landing = step.context;
+          // Cross-method recovery needs a real owner and a visited destination
+          // declaration. An ordinary header is eligible for value reads only.
+          const movedDefault = skipped && (
+            (opener.context.outer === landing.outer &&
+              opener.context.singletonPart !== landing.singletonPart) ||
+            (opener.walk === 'header' && step.walk === (landing.scope ? 'method' : 'header') &&
+              landing.outer !== undefined && node.startIndex >= skipped.endIndex)
+          );
+          if (movedDefault) {
+            context = opener.context;
+            // A body landing in another header moves only its reads.
+            const defaults = relocatedDefaults.get(skipped.id) ?? [];
+            defaults.push({ body: node, walkCalls: !!landing.scope });
+            relocatedDefaults.set(skipped.id, defaults);
+            if (landing.scope) {
+              context = { ...context, scope: skipped };
+            } else {
+              valuesOnly = true;
+            }
+          }
+          if (movedDefault || (openerScope && openerScope.id !== landing.scope?.id &&
+              parentId !== openerScope.id)) {
+            bodiesByOpener.set(opener.node.id, node);
+            relocatedBodies.add(node.id);
+            if (!valuesOnly && walk !== 'omitted' && (opener.walk === 'method' || opener.walk === 'header')) {
+              walk = 'method';
+            }
+          } else if (hiddenSingleton !== step.hiddenSingleton) {
+            // Moving across a hidden singleton only changes singleton readers.
+            singletonValueChildren.set(opener.node.id, children);
+            singletonValueChildren.set(node.id, []);
+          }
+        }
+        // Only nested singleton readers exclude a body opened outside a method.
+        if (outsideMethod) singletonValueChildren.set(node.id, []);
+      }
+      if (valuesOnly) walk = 'omitted';
+      levels.push({ openers: [], next: 0, valuesOnly });
+      pending.push(null);
+    }
+    const singleton = kind === 'singleton_method';
+    const method = kind === 'method';
+    const object = singleton ? getChildByField(node, 'object') : null;
+    const body = singleton || method ? getChildByField(node, 'body') : null;
+    const parameters = singleton || method ? getChildByField(node, 'parameters') : null;
+    // A def inside a skipped header cannot restart the call walk. For a
+    // visited nested singleton, the receiver still runs in the enclosing scope.
+    const visible = context.outer === undefined || context.scope !== undefined;
+    const walksParameters = singleton && context.scope !== undefined;
+    let header = context;
+    let inside = context;
+    if (visible && (singleton || method)) {
+      header = {
+        outer: context.outer ?? node.id,
+        singletonPart: walksParameters ? node.id : context.singletonPart,
+        scope: walksParameters ? context.scope : undefined,
+      };
+      inside = { ...header, scope: node };
+    } else if (visible && kind === 'class') {
+      header = inside = outside;
+    }
+    const childReceiver = object ? { definition: node, end: object.endIndex, visible } : undefined;
+    const startsScope = singleton || method || kind === 'class';
+    const inherited = startsScope ? undefined : receiver;
+    // Match the declaration dispatcher's subtree skips. Inside a method it
+    // is the call walker instead, which traverses assignments and modules.
+    const dispatches = walk === 'file' || walk === 'class';
+    const classLike = kind === 'class' || (dispatches && kind === 'module');
+    const classBody = classLike ? getChildByField(node, 'body') : null;
+    const name = singleton || method ? getChildByField(node, 'name') : null;
+    const skippedAssignment = kind === 'assignment' && (walk === 'file' || (walk === 'class' &&
+      (getChildByField(node, 'left') ?? children[0])?.type === 'constant'));
+    const callName = dispatches && kind === 'call' && !getChildByField(node, 'receiver')
+      ? getChildByField(node, 'method') : null;
+    const callText = callName ? getNodeText(callName, source) : undefined;
+    const skippedMixin = (callText === 'include' || callText === 'extend' || callText === 'prepend') &&
+      (getChildByField(node, 'arguments') || children.some(child => child.type === 'argument_list'));
+    for (let i = children.length - 1; i >= 0; i--) {
+      const child = children[i];
+      if (!child) continue;
+      const entersScope = child.id === body?.id || (walksParameters && child.id === parameters?.id);
+      const isReceiver = child.id === object?.id;
+      // An unvisited declaration keeps the nearest indexed default owner.
+      const skippedDefault = (startsScope && visible && !isReceiver) || kind === 'heredoc_body'
+        ? undefined : step.skippedDefault;
+      const hiddenPart = singleton && !visible && !isReceiver;
+      let childContext = entersScope ? inside : header;
+      // A default opened in the receiver can land inside this very singleton.
+      if (isReceiver && walksParameters) childContext = { ...header, singletonPart: child.id };
+      let childWalk = walk;
+      if (walk === 'omitted' || ((startsScope || kind === 'module') && walk === 'header') ||
+          skippedAssignment || skippedMixin) {
+        childWalk = 'omitted';
+      } else if (singleton || method) {
+        if (!name || name.isMissing) childWalk = 'omitted';
+        else if (entersScope || walksParameters) childWalk = 'method';
+        else childWalk = 'header';
+      } else if (classLike) {
+        childWalk = classBody ? (child.id === classBody.id ? 'class' : 'omitted')
+          : (kind === 'class' ? 'class' : 'omitted');
+      }
+      pending.push({
+        node: child,
+        parentId: node.id,
+        context: childContext,
+        walk: childWalk,
+        // A method receiver evaluates in the surrounding scope.
+        outsideMethod: visible && startsScope && !isReceiver ? kind === 'class' : outsideMethod,
+        receiver: isReceiver ? childReceiver : inherited,
+        skippedDefault: visible && !walksParameters && child.id === parameters?.id ? node : skippedDefault,
+        hiddenSingleton: hiddenPart ? node.id : hiddenSingleton,
+      });
+    }
+  }
+  return { openers, receiverBodies, relocatedDefaults, bodiesByOpener, relocatedBodies, singletonValueChildren };
+}
 
 interface CfmlQuerySpan {
   nested: boolean;
@@ -988,6 +1214,10 @@ export class TreeSitterExtractor {
   private cfmlQueryBounds?: readonly CfmlQuerySpan[];
   private cfmlQueryExpressions: CfmlQuerySite[] = [];
   private tree: Tree | null = null;
+  private rubyHeredocCache?: RubyHeredocs;
+  private rubyHeredocs?: RubyHeredocs;
+  private rubySingletons = new Map<number, RubySingletonParts>();
+  private rubyMovedHeredocs = new Set<number>();
   private nodes: Node[] = [];
   /**
    * The file's nodes by id, the first of an id as `nodes.find` finds it. A
@@ -1001,6 +1231,7 @@ export class TreeSitterExtractor {
   private unresolvedReferences: UnresolvedReference[] = [];
   // Spans in the append-only reference list, one per parameter list already scanned inside another.
   private nestedParameterTypeRefs?: Map<number, { start: number; end: number }>;
+  private rubyHeredocBindings?: Map<number, boolean>;
   // Value-reference edges (default ON; set CODEGRAPH_VALUE_REFS=0 to disable; see flushValueRefs).
   // Same-file reads of file-scope const/var symbols → `references` edges so impact analysis catches
   // value consumers ("change this constant/table, affect its readers").
@@ -1218,15 +1449,20 @@ export class TreeSitterExtractor {
         this.source = preParsed;
         parsed = preParsed;
       }
-      if (this.language === 'cfscript') {
-        parsed = maskCfmlQueryCommentHashes(parsed, this.cfmlQueryBounds);
-      }
       // Within the file's budget: a parse that never ends (#3274) is cancelled.
       const budgetMs = parseBudgetMs ?? indexParseBudgetMs(parsed.length);
       const rubyDeadline = this.language === 'ruby' ? Date.now() + budgetMs : 0;
-      this.tree = rubyDeadline
-        ? parseBeforeDeadline(parser, parsed, rubyDeadline)
-        : parseWithinBudget(parser, parsed, budgetMs);
+      if (this.language === 'cfscript') {
+        this.tree = parseCfmlQueryMasks(parser, parsed, Date.now() + budgetMs, this.cfmlQueryBounds);
+      } else {
+        this.tree = rubyDeadline
+          ? parseBeforeDeadline(parser, parsed, rubyDeadline)
+          : parseWithinBudget(parser, parsed, budgetMs);
+      }
+      this.rubyHeredocCache = undefined;
+      this.rubyHeredocs = undefined;
+      this.rubySingletons.clear();
+      this.rubyMovedHeredocs.clear();
       if (!this.tree) {
         throw new ParseTimeoutError(budgetMs);
       }
@@ -1234,24 +1470,27 @@ export class TreeSitterExtractor {
         let rubySource = parsed;
         const visibleSites = new Map<number, string>();
         let tentative: Tree | null = null;
+        const rootErrorAppend = rubyQuotedAppendInRootError(this.tree.rootNode, parsed, rubyDeadline, visibleSites);
         try {
           for (let attempt = 0; Date.now() < rubyDeadline; attempt++) {
-            const append = findRubyQuotedAppend(
+            const append = attempt === 0 && rootErrorAppend ? rootErrorAppend : findRubyQuotedAppend(
               (tentative ?? this.tree).rootNode, rubySource, rubyDeadline, visibleSites, tentative !== null,
+              rootErrorAppend ?? undefined,
             );
             if (append === null && tentative && Date.now() < rubyDeadline) {
               this.tree.delete();
               this.tree = tentative;
               tentative = null;
             }
-            if (!append || attempt === RUBY_QUOTED_APPEND_RETRIES || Date.now() >= rubyDeadline) break;
+            if (!append || attempt === RUBY_QUOTED_APPEND_RETRIES ||
+              (rootErrorAppend && attempt > 0) || Date.now() >= rubyDeadline) break;
             const { operator } = append;
             // Move one ASCII space or tab. Keep the first tree until the whole repair is proved.
             const corrected = rubySource.slice(0, operator - 1) + '<<' +
               rubySource.charAt(operator - 1) + rubySource.slice(operator + 2);
             const retry = parseBeforeDeadline(parser, corrected, rubyDeadline);
             if (!retry) break;
-            if (!rubyQuotedAppendIsShift(retry.rootNode, append)) {
+            if ((rootErrorAppend && retry.rootNode.hasError) || !rubyQuotedAppendIsShift(retry.rootNode, append)) {
               retry.delete();
               break;
             }
@@ -1318,6 +1557,9 @@ export class TreeSitterExtractor {
       const packageNodeId = this.extractFilePackage(this.tree.rootNode);
       if (packageNodeId) this.nodeStack.push(packageNodeId);
 
+      if (this.language === 'ruby' && this.source.includes('<<') && this.source.includes('|')) {
+        this.rubyHeredocBindings = rubyHeredocBindings(this.tree.rootNode);
+      }
       this.visitNode(this.tree.rootNode);
       if (this.cfmlQueryExpressions.length > 0) {
         this.extractCfmlQueryCalls(budgetMs, startTime);
@@ -1379,6 +1621,7 @@ export class TreeSitterExtractor {
       this.source = '';
       this.sourceAsWritten = null;
       this.cfmlQueryExpressions = [];
+      this.rubyHeredocBindings = undefined;
     }
 
     return {
@@ -1716,9 +1959,16 @@ export class TreeSitterExtractor {
       if (targets.size === 0) return;
     }
 
+    const rubyHeredocs = this.rubyHeredocCache;
+    const relocatedBodies = this.rubyHeredocs?.relocatedBodies ?? rubyHeredocs?.scopedBodies;
     for (const scope of scopes) {
       const seen = new Set<string>();
-      const stack: SyntaxNode[] = [scope.node];
+      const rubySingleton = this.rubySingletons.get(scope.node.id);
+      const stack = rubySingleton ? [...rubySingleton.defaults] : [scope.node];
+      if (rubySingleton) {
+        const body = getChildByField(scope.node, 'body');
+        if (body) stack.push(body);
+      }
       // Dart and Pascal attach a function/method BODY as a *next sibling* of the
       // signature node that is stored as the reader scope (Dart `method_signature`
       // ← `function_body`; Pascal `declProc` ← `block`, both under a `defProc`),
@@ -1729,12 +1979,42 @@ export class TreeSitterExtractor {
       // elsewhere.) A Pascal routine nested in another is stored as its whole
       // `defProc`, body included, and the `block` after it is the outer
       // routine's body: its reads are not the nested routine's.
-      const sib = scope.node.type === 'defProc' ? null : scope.node.nextNamedSibling;
+      const sib = rubySingleton || scope.node.type === 'defProc' ? null : scope.node.nextNamedSibling;
       if (sib && (sib.type === 'function_body' || sib.type === 'block')) stack.push(sib);
       let visited = 0;
       while (stack.length > 0 && visited < TreeSitterExtractor.MAX_VALUE_REF_NODES) {
         const n = stack.pop()!;
         visited++;
+        if (relocatedBodies?.has(n.id)) continue;
+        if (rubyHeredocs && this.rubyMovedHeredocs.has(n.id)) {
+          // A receiver heredoc can land inside a later ordinary method.
+          // Keep the broad reads of enclosing methods that contain its opener.
+          if (rubySingleton) continue;
+          const opener = rubyHeredocs.openers.get(n.id);
+          if (opener !== undefined && opener < scope.node.startIndex) continue;
+        }
+        if (rubySingleton) {
+          const children = this.rubyHeredocs?.singletonValueChildren.get(n.id);
+          if (children) {
+            pushAll(stack, children);
+            continue;
+          }
+          if (n.type === 'singleton_method') {
+            // A nested singleton evaluates its receiver here, even when its
+            // declaration was skipped by the call walk.
+            const nested = this.rubySingletons.get(n.id);
+            if (nested) {
+              for (const expression of nested.enclosing) {
+                if (this.rubyMovedHeredocs.has(expression.id)) pushAll(stack, expression.namedChildren);
+                else stack.push(expression);
+              }
+            } else {
+              const receiver = getChildByField(n, 'object');
+              if (receiver) stack.push(receiver);
+            }
+            continue;
+          }
+        }
         // `constant` covers Ruby, where both a constant's definition and its
         // references are `constant`-typed nodes, not `identifier`. `name` covers
         // PHP, where a constant reference — bare `MAX_ITEMS` or the const half of
@@ -1763,7 +2043,9 @@ export class TreeSitterExtractor {
             });
           }
         }
-        for (const c of n.namedChildren) {
+        const body = rubyHeredocs?.bodiesByOpener.get(n.id);
+        const expression = body && relocatedBodies?.has(body.id) ? body : n;
+        for (const c of expression.namedChildren) {
           if (c) stack.push(c);
         }
       }
@@ -1870,6 +2152,7 @@ export class TreeSitterExtractor {
     if (!this.extractor) return;
 
     const nodeType = node.type;
+    if (nodeType === 'heredoc_body' && this.skipRubyHeredocBody(node)) return;
     let skipChildren = false;
 
     // Language-specific custom visitor hook
@@ -2595,7 +2878,12 @@ export class TreeSitterExtractor {
   /**
    * Extract a function
    */
-  private extractFunction(node: SyntaxNode, nameOverride?: string, queueBody?: QueueFunctionBody): void {
+  private extractFunction(
+    node: SyntaxNode,
+    nameOverride?: string,
+    queueBody?: QueueFunctionBody,
+    rubySingletonDefaults?: SyntaxNode[],
+  ): void {
     if (!this.extractor) return;
 
     // If the language provides getReceiverType and this function has a receiver
@@ -2687,7 +2975,7 @@ export class TreeSitterExtractor {
     const isExported = commonJsExport || this.exportedMemberFn === node.id || this.extractor.isExported?.(node, this.source);
     const isAsync = this.extractor.isAsync?.(node);
     const isStatic = this.extractor.isStatic?.(node);
-    const returnType = this.extractor.getReturnType?.(node, this.source);
+    const returnType = this.extractor.getReturnType?.(node, this.source, name);
 
     const funcNode = this.createNode('function', name, node, {
       docstring,
@@ -2712,17 +3000,17 @@ export class TreeSitterExtractor {
     this.nodeStack.push(funcNode.id);
     const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
       ?? getChildByField(node, this.extractor.bodyField);
-    if (body && queueBody) {
-      const defaults: SyntaxNode[] = [];
+    if (queueBody && (body || rubySingletonDefaults?.length)) {
+      const defaults = rubySingletonDefaults ?? [];
       this.visitParameterDefaults(node, body, (value) => defaults.push(value));
       // The body walker keeps this scope active for the defaults and body.
       queueBody(body, defaults);
       return;
     }
     this.visitParameterDefaults(node, body);
-    if (body) {
-      this.visitFunctionBody(body, funcNode.id);
-    }
+    // A nested method can end before its default heredoc, even without a body.
+    this.visitRelocatedRubyDefaults(node);
+    if (body) this.visitFunctionBody(body, funcNode.id);
     this.nodeStack.pop();
   }
 
@@ -2779,7 +3067,7 @@ export class TreeSitterExtractor {
       visibility: this.extractor!.getVisibility?.(node),
       isAsync: this.extractor!.isAsync?.(node),
       isStatic: member.isStatic,
-      returnType: this.extractor!.getReturnType?.(node, this.source),
+      returnType: this.extractor!.getReturnType?.(node, this.source, member.name),
     });
     if (method) {
       this.extractTypeAnnotations(node, method.id);
@@ -3217,7 +3505,7 @@ export class TreeSitterExtractor {
     // Only persist abstract when true — a false return must not mint `isAbstract: false`
     // on every ordinary method (breaks kernel↔wasm parity JSON equality).
     const isAbstract = this.extractor.isAbstract?.(node) ? true : undefined;
-    const returnType = this.extractor.getReturnType?.(node, this.source);
+    const returnType = this.extractor.getReturnType?.(node, this.source, name);
     // A method that is a top-level declaration (Go: `func (r *T) Name()`) has
     // the same exportedness rule as a function — the name's case — and a
     // consumer asking "can another package name this?" needs it on methods
@@ -3273,6 +3561,7 @@ export class TreeSitterExtractor {
     const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
       ?? getChildByField(node, this.extractor.bodyField);
     this.visitParameterDefaults(node, body);
+    this.visitRelocatedRubyDefaults(node, !body);
     if (body) {
       this.visitFunctionBody(body, methodNode.id);
     }
@@ -8481,21 +8770,75 @@ export class TreeSitterExtractor {
     return nameNode?.type === 'identifier' ? getNodeText(nameNode, this.source) : null;
   }
 
+  private getRubyHeredocs(): RubyHeredocs {
+    return this.rubyHeredocs ??= this.cachedRubyHeredocs();
+  }
+
+  private cachedRubyHeredocs(): RubyHeredocs {
+    return this.rubyHeredocCache ??= this.source.includes('<<')
+      ? rubyHeredocs(this.tree!.rootNode, this.source)
+      : {
+          openers: new Map(), receiverBodies: new Map(), relocatedDefaults: new Map(),
+          bodiesByOpener: new Map(), relocatedBodies: new Set(), singletonValueChildren: new Map(),
+        };
+  }
+
+  private skipRubyHeredocBody(node: SyntaxNode): boolean {
+    if (this.rubyHeredocs) return this.rubyHeredocs.relocatedBodies.has(node.id);
+    const activate = this.rubyHeredocCache?.scopedBodies?.get(node.id);
+    if (activate) this.rubyHeredocs = this.rubyHeredocCache;
+    return activate !== undefined;
+  }
+
+  private visitRelocatedRubyDefaults(node: SyntaxNode, emptyClassMethod = false): void {
+    if (this.language !== 'ruby' || !getChildByField(node, 'parameters')) return;
+    // Empty class methods never started the file-wide heredoc walk. Claim
+    // only their own bodies, leaving unrelated hidden openers untouched.
+    const heredocs = emptyClassMethod ? this.cachedRubyHeredocs() : this.getRubyHeredocs();
+    const scoped = !this.rubyHeredocs;
+    for (const { body, walkCalls } of heredocs.relocatedDefaults.get(node.id) ?? []) {
+      if (walkCalls) {
+        for (const child of namedChildrenOf(body)) this.visitFunctionBody(child, '');
+      }
+      if (scoped) {
+        // A nested consumer can activate the walk. Defer that effect until
+        // we reach this body, so earlier siblings keep their original calls.
+        (heredocs.scopedBodies ??= new Map()).set(body.id, !!this.rubyHeredocs);
+        this.rubyHeredocs = undefined;
+      }
+    }
+  }
+
   private visitFunctionBody(body: SyntaxNode, _functionId: string): void {
     if (!this.extractor) return;
 
     const pending: PendingVisit[] = [{ node: body }];
+    let rubyBlockParameters = this.language === 'ruby' ? new RubyBlockParameters() : undefined;
     const queueNamedBodies = this.language === 'typescript' || this.language === 'tsx';
-    const queueBody: QueueFunctionBody | undefined = queueNamedBodies ? (nestedBody, defaults) => {
+    const queueBody: QueueFunctionBody = (nestedBody, defaults) => {
+      // Only the receiver sees enclosing Ruby block parameters.
+      if (rubyBlockParameters) {
+        const outer = rubyBlockParameters;
+        rubyBlockParameters = new RubyBlockParameters();
+        pending.push({ leaveScope: () => { rubyBlockParameters = outer; } });
+      }
       // Visit defaults and body in the new scope, then restore the enclosing scope.
-      pending.push(null, { node: nestedBody });
+      pending.push(null);
+      if (nestedBody) pending.push({ node: nestedBody });
       for (let i = defaults.length - 1; i >= 0; i--) {
         pending.push({ node: defaults[i]! });
       }
-    } : undefined;
+    };
     // Return children for the walk to visit when no structural handler owns them.
     const visitForCallsAndStructure = (node: SyntaxNode, parent?: SyntaxNode): SyntaxNode[] | undefined => {
       const nodeType = node.type;
+      if (nodeType === 'heredoc_body' &&
+          (this.rubyMovedHeredocs.has(node.id) || this.skipRubyHeredocBody(node))) return;
+      if (nodeType === 'heredoc_beginning' && this.language === 'ruby') {
+        return this.getRubyHeredocs().bodiesByOpener.get(node.id)?.namedChildren;
+      }
+      const leaveScope = rubyBlockParameters?.enter(node, nodeType, parent);
+      if (leaveScope) pending.push({ leaveScope });
 
       // A function-like macro defined inside a body is still a macro (#1838).
       if ((this.language === 'c' || this.language === 'cpp') && nodeType === 'preproc_function_def') {
@@ -8554,7 +8897,9 @@ export class TreeSitterExtractor {
         this.extractKotlinInfixCall(node);
       } else if (this.extractor!.extractBareCall) {
         const calleeName = this.extractor!.extractBareCall(node, this.source);
-        if (calleeName && this.nodeStack.length > 0) {
+        if (calleeName &&
+          !(this.rubyHeredocBindings?.get(node.id) ?? rubyBlockParameters?.has(calleeName)) &&
+          this.nodeStack.length > 0) {
           const callerId = this.nodeStack[this.nodeStack.length - 1];
           if (callerId) {
             this.unresolvedReferences.push({
@@ -8728,10 +9073,38 @@ export class TreeSitterExtractor {
       // recursion below, keeping their inner calls attributed to the enclosing
       // function: this bounds the new nodes to NAMED functions only (no explosion,
       // no lost edges). extractFunction handles the nested body, so we return.
-      if (this.extractor!.functionTypes.includes(nodeType)) {
+      const rubySingleton = this.language === 'ruby' && nodeType === 'singleton_method';
+      if (rubySingleton || this.extractor!.functionTypes.includes(nodeType)) {
         const nestedName = extractName(node, this.source, this.extractor!);
         if (nestedName && nestedName !== '<anonymous>') {
-          this.extractFunction(node, undefined, queueBody);
+          if (rubySingleton) {
+            const receiver = getChildByField(node, 'object');
+            const parameters = getChildByField(node, 'parameters');
+            const heredocs = this.getRubyHeredocs();
+            const movedHeredocs = heredocs.receiverBodies.get(node.id) ?? [];
+            const enclosing = receiver ? [receiver] : [];
+            pushAll(enclosing, movedHeredocs);
+            const defaults = parameters ? [parameters] : [];
+            for (const child of namedChildrenOf(node)) {
+              if (child.type !== 'heredoc_body' || this.rubyMovedHeredocs.has(child.id) ||
+                  heredocs.relocatedBodies.has(child.id)) continue;
+              const opener = heredocs.openers.get(child.id);
+              if (parameters && opener !== undefined &&
+                  opener >= parameters.startIndex && opener < parameters.endIndex) {
+                defaults.push(child);
+              } else {
+                enclosing.push(child);
+              }
+            }
+            // Evaluate the receiver before entering the nested function scope.
+            pending.push({ node, rubySingleton: { enclosing, defaults, movedHeredocs }, queueBody });
+            // These roots keep the current bindings without probing the method's body field.
+            for (let i = enclosing.length - 1; i >= 0; i--) {
+              pending.push({ node: enclosing[i]! });
+            }
+            return;
+          }
+          this.extractFunction(node, undefined, queueNamedBodies ? queueBody : undefined);
           return;
         }
         // `const handleSubmit = useCallback(() => {…}, [deps])` — React's
@@ -8768,7 +9141,7 @@ export class TreeSitterExtractor {
         // the declarator; a destructuring or otherwise unnamed binding stays
         // anonymous and falls through.
         if (this.declaratorBoundFunction(node)) {
-          this.extractFunction(node, undefined, nodeType === 'arrow_function' ? queueBody : undefined);
+          this.extractFunction(node, undefined, queueNamedBodies && nodeType === 'arrow_function' ? queueBody : undefined);
           return;
         }
         // `Ctor.prototype.m = function () {…}` in a body — a module wrapper,
@@ -8822,6 +9195,18 @@ export class TreeSitterExtractor {
       const step = pending.pop();
       if (!step) {
         this.nodeStack.pop();
+        continue;
+      }
+      if ('leaveScope' in step) {
+        step.leaveScope();
+        continue;
+      }
+      if ('rubySingleton' in step) {
+        // The enclosing walk already visited these. The tree still places
+        // them inside the nested function's parameters or body.
+        for (const heredoc of step.rubySingleton.movedHeredocs) this.rubyMovedHeredocs.add(heredoc.id);
+        this.rubySingletons.set(step.node.id, step.rubySingleton);
+        this.extractFunction(step.node, undefined, step.queueBody, step.rubySingleton.defaults);
         continue;
       }
       const children = 'body' in step
@@ -11270,6 +11655,209 @@ export class TreeSitterExtractor {
   }
 }
 
+
+interface CfmlQueryBoundaryWitness {
+  damagedExpression?: string;
+  literals?: string;
+  binding?: string;
+}
+
+/** Match both literals using the parser's own ranges. A clean binding can
+ * still establish the earlier quote when recovery leaves no later literal owner. */
+function cfmlEarlierQueryBoundaries(
+  root: SyntaxNode, source: string, disputes: readonly CfmlQueryDispute[], allowRecoveredBindings = false,
+): Map<CfmlQueryDispute, CfmlQueryBoundaryWitness> {
+  const result = new Map<CfmlQueryDispute, CfmlQueryBoundaryWitness>();
+  const cursor = root.walk();
+  const parents: SyntaxNode[] = [];
+  let index = 0;
+  let first: { boundary: string; owner: SyntaxNode } | undefined;
+  try {
+    for (;;) {
+      const node = cursor.currentNode;
+      const start = node.startIndex;
+      const end = node.endIndex;
+      while (disputes[index] && disputes[index]!.end <= start) {
+        index++;
+        first = undefined;
+      }
+      const dispute = disputes[index];
+      if (!dispute) return result;
+      if (end >= dispute.start && (allowRecoveredBindings || !node.isError)) {
+        const parent = parents[parents.length - 1];
+        if (allowRecoveredBindings && !dispute.requiresOriginalBoundary && first &&
+            parent?.id === first.owner.id && !parent.hasError &&
+            (parent.type === 'query_expression' || parent.type === 'arguments') &&
+            parent.endIndex < dispute.end && start > dispute.earlyClose && end > start &&
+            node.isNamed && !node.isExtra && !node.hasError && !result.has(dispute)) {
+          result.set(dispute, { binding: `${first.boundary}/${node.type}:${start}:${end}` });
+        }
+        // Even when neither call survives recovery, the parser can retain both
+        // SQL tokens under ERROR. Require exact first quotes and a distinct later token.
+        const recoveredSql = allowRecoveredBindings && node.type === 'query_text' && parent?.isError &&
+          ((start === dispute.start + 1 && end === dispute.earlyClose) ||
+            (first?.owner.hasError && (first.owner.isError || first.owner.endIndex < start)));
+        const sql = recoveredSql || (node.type === 'query_text' && parent?.type === 'query_expression');
+        // An unfinished argument can leave damage across the early quote.
+        // If recovery accepts that quote inside a string, the damage can
+        // instead reach the proposed closing quote from a later expression.
+        // Protect either boundary before masking the whole range as SQL.
+        if (allowRecoveredBindings && node.hasError && start > dispute.start && end > dispute.earlyClose &&
+            (start <= dispute.earlyClose ||
+              (start < dispute.end - 1 && end >= dispute.end - 1 && !result.has(dispute)))) {
+          result.set(dispute, { damagedExpression: `${node.type}:${start}:${end}` });
+        }
+        if ((sql || node.type === 'string') && parent && !node.hasError) {
+          // The grammar owns both the query_text and its surrounding quotes.
+          const open = sql ? start - 1 : start;
+          // A query_text under ERROR can extend to EOF. Check the disputed closing
+          // quote inside that token, not the parser's recovery endpoint.
+          const close = recoveredSql ? Math.min(end, dispute.end - 1) : sql ? end : end - 1;
+          const quote = source[open];
+          if ((quote === '"' || quote === "'") && source[close] === quote) {
+            const boundary = `${open}:${close}:${parent.type}:${parent.startIndex}:${parent.endIndex}`;
+            if (open === dispute.start && close === dispute.earlyClose &&
+                (!parent.hasError || (sql && allowRecoveredBindings))) {
+              first = { boundary, owner: parent };
+            }
+            if (first && (recoveredSql || !parent.hasError) && open > dispute.earlyClose && close >= dispute.end - 1) {
+              // A recovered query can still own its intact first literal.
+              // Require a separate, intact later literal to corroborate that reading.
+              const needsSeparateOwner = dispute.requiresOriginalBoundary || first.owner.hasError;
+              if (!needsSeparateOwner || first.owner.endIndex <= open || (first.owner.isError && recoveredSql)) {
+                result.set(dispute, { ...result.get(dispute), literals: `${first.boundary}/${boundary}` });
+                index++;
+                first = undefined;
+              }
+            }
+          }
+        }
+        if (cursor.gotoFirstChild()) {
+          parents.push(node);
+          continue;
+        }
+      }
+      while (!cursor.gotoNextSibling()) {
+        if (!cursor.gotoParent()) return result;
+        parents.pop();
+      }
+    }
+  } finally {
+    cursor.delete();
+  }
+}
+
+function parseCfmlQueryMasks(
+  parser: Parser, source: string, deadline: number, bounds?: readonly CfmlQuerySpan[],
+): Tree | null {
+  const parse = (masked: string, opaque: readonly CfmlOpaqueQuery[]) => {
+    if (!opaque.length) return parseBeforeDeadline(parser, masked, deadline);
+    const tree = parseBeforeDeadline(parser, opaqueCfmlQuerySource(masked, opaque), deadline);
+    if (!tree || matchesCfmlQueryText(tree.rootNode, opaque)) return tree;
+    tree.delete();
+    return Date.now() < deadline ? parseBeforeDeadline(parser, masked, deadline) : null;
+  };
+  let plan = planCfmlQueryMasks(source, bounds);
+  if (!plan.disputes.length) return parse(applyCfmlQueryMasks(source, plan.marks), plan.opaque);
+
+  const baseline = planCfmlQueryMasks(source, bounds, !bounds, false);
+  const original = applyCfmlQueryMasks(source, baseline.marks);
+  const earlier = parse(original, baseline.opaque);
+  if (!earlier) return null;
+  let trial: Tree | null = null;
+  let keepEarlier = false;
+  try {
+    const allowRecoveredBindings = earlier.rootNode.hasError;
+    const witnesses = cfmlEarlierQueryBoundaries(earlier.rootNode, source, plan.disputes, allowRecoveredBindings);
+    const unresolved = plan.disputes.filter(dispute =>
+      !dispute.unproved && !dispute.requiresOriginalBoundary && !witnesses.has(dispute));
+    // The grammar can prefer a valid-looking long ordinary string over the
+    // early query token. Neutralize only the early bodies in one trial to
+    // see whether their unchanged surroundings also support a clean split.
+    const projection: CfmlOpaqueQuery[] = [];
+    for (const { start, earlyClose } of unresolved) {
+      const hash = source.slice(start + 1, earlyClose).indexOf('#');
+      if (hash !== -1) projection.push({
+        start: start + 1, end: earlyClose, interpolations: [{ start: start + 1 + hash, end: earlyClose }],
+      });
+    }
+    let alternate: Map<CfmlQueryDispute, CfmlQueryBoundaryWitness> | undefined;
+    if (projection.length) {
+      const projected = Date.now() < deadline
+        ? parseBeforeDeadline(parser, opaqueCfmlQuerySource(original, projection), deadline)
+        : null;
+      if (!projected) {
+        keepEarlier = true;
+        return earlier;
+      }
+      try {
+        alternate = cfmlEarlierQueryBoundaries(projected.rootNode, source, unresolved);
+      } finally {
+        projected.delete();
+      }
+    }
+    const preserve = plan.disputes.filter(dispute =>
+      dispute.unproved || witnesses.has(dispute) || alternate?.has(dispute));
+    if (preserve.length) plan = mergeCfmlQueryMasks(plan, baseline, preserve);
+    const masked = applyCfmlQueryMasks(source, plan.marks);
+    if (masked === original && plan.opaque.length === baseline.opaque.length && plan.opaque.every((query, i) => {
+      const prior = baseline.opaque[i]!;
+      return query.start === prior.start && query.end === prior.end &&
+        query.interpolations.length === prior.interpolations.length &&
+        query.interpolations.every(({ start, end }, j) =>
+          start === prior.interpolations[j]!.start && end === prior.interpolations[j]!.end);
+    })) {
+      keepEarlier = true;
+      return earlier;
+    }
+
+    trial = parse(masked, plan.opaque);
+    if (trial) {
+      const confirmed = witnesses.size
+        ? cfmlEarlierQueryBoundaries(trial.rootNode, source, preserve, allowRecoveredBindings)
+        : undefined;
+      const addedError = preserve.length && !allowRecoveredBindings && trial.rootNode.hasError;
+      if (!addedError && [...witnesses].every(([dispute, boundary]) => {
+        const actual = confirmed?.get(dispute);
+        return boundary.literals ? actual?.literals === boundary.literals :
+          actual?.binding === boundary.binding && actual?.damagedExpression === boundary.damagedExpression;
+      })) {
+        const accepted = trial;
+        trial = null;
+        return accepted;
+      }
+    }
+    keepEarlier = true;
+    return earlier;
+  } finally {
+    trial?.delete();
+    if (!keepEarlier) earlier.delete();
+  }
+}
+
+/** A successful trial must still read every changed literal as SQL. Check
+ * all exact ranges in one source-order tree walk. */
+function matchesCfmlQueryText(root: SyntaxNode, queries: readonly CfmlOpaqueQuery[]): boolean {
+  if (root.hasError) return false;
+  const cursor = root.walk();
+  let index = 0;
+  try {
+    for (;;) {
+      const node = cursor.currentNode;
+      const query = queries[index]!;
+      if (node.startIndex > query.start) return false;
+      if (node.startIndex === query.start && node.type === 'query_text') {
+        if (node.endIndex !== query.end) return false;
+        if (++index === queries.length) return true;
+      } else if (node.endIndex > query.start && cursor.gotoFirstChild()) continue;
+      while (!cursor.gotoNextSibling()) {
+        if (!cursor.gotoParent()) return false;
+      }
+    }
+  } finally {
+    cursor.delete();
+  }
+}
 
 /** A parse that ran past its budget (parseWithinBudget), recorded as the file's parse timing out. */
 class ParseTimeoutError extends Error {

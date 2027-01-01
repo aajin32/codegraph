@@ -1,5 +1,5 @@
 import type { Node as SyntaxNode, Tree } from 'web-tree-sitter';
-import { getNodeText, getChildByField } from '../tree-sitter-helpers';
+import { getNodeText, getChildByField, namedChildrenOf } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
 
 export const RUBY_QUOTED_APPEND_RETRIES = 4;
@@ -45,6 +45,68 @@ interface RubyQuotedAppend {
   end: number;
 }
 
+function quotedAppendSpan(
+  source: string, call: SyntaxNode, name: SyntaxNode, args: SyntaxNode, opener: SyntaxNode,
+): RubyQuotedAppend | null {
+  const start = name.startIndex;
+  const operator = opener.startIndex;
+  const end = opener.endIndex;
+  const quote = source[operator + 2];
+  const lineStart = start - name.startPosition.column;
+  if (args.namedChildCount !== 1 || call.endIndex !== end ||
+    end - operator <= 4 || (quote !== '"' && quote !== "'") || source[end - 1] !== quote ||
+    name.startPosition.row !== opener.endPosition.row ||
+    !rubyQuotedAppendPattern().test(source.slice(lineStart, operator + 3))) return null;
+  return { start, operator, end };
+}
+
+// An unterminated heredoc can consume both closing ends, leaving a
+// top-level ERROR with the apparent command and heredoc as siblings.
+// There is no method body to prove a binding until after a tentative parse.
+export function rubyQuotedAppendInRootError(
+  root: SyntaxNode, source: string, deadline: number, visibleSites: Map<number, string>,
+): RubyQuotedAppend | null {
+  if (!root.isError) return null;
+  const body = root.lastNamedChild;
+  const marker = body?.lastNamedChild;
+  let statement = body?.previousNamedSibling;
+  if (statement?.type === 'comment') {
+    const before = statement.previousNamedSibling;
+    if (source[statement.startIndex] !== '#' || !before || before.endPosition.row !== statement.startPosition.row ||
+      !/^[ \t]*$/.test(source.slice(before.endIndex, statement.startIndex))) return null;
+    statement = before;
+  }
+  // A trailing semicolon can wrap the command and preceding statements in a body_statement.
+  const call = statement?.type === 'body_statement' ? statement.lastNamedChild : statement;
+  if (call && statement?.type === 'body_statement' &&
+    !/^[ \t]*;[ \t\r\n]*$/.test(source.slice(call.endIndex, statement.endIndex))) {
+    return null;
+  }
+  if (body?.type !== 'heredoc_body' || marker?.type !== 'heredoc_end' ||
+    marker.startIndex !== source.length || marker.endIndex !== source.length ||
+    call?.type !== 'call' || call.childForFieldName('receiver')) return null;
+  const name = call.childForFieldName('method');
+  const args = call.childForFieldName('arguments');
+  const opener = args?.firstNamedChild;
+  if (name?.type !== 'identifier' || name.startIndex !== call.startIndex ||
+    args?.type !== 'argument_list' || opener?.type !== 'heredoc_beginning' ||
+    !/^[ \t]+$/.test(source.slice(name.endIndex, opener.startIndex))) return null;
+  const append = quotedAppendSpan(source, call, name, args, opener);
+  if (!append) return null;
+
+  // Preserve intact declarations already exposed before the apparent opener.
+  // Other direct children can be fragments of the lost class or method.
+  let visited = 0;
+  for (const child of namedChildrenOf(root)) {
+    if (child.startIndex >= append.start) break;
+    if ((visited++ & 255) === 0 && Date.now() >= deadline) return null;
+    const kind = child.type;
+    if ((kind === 'class' || kind === 'module' || kind === 'method' || kind === 'singleton_method') &&
+      !child.hasError) visibleSites.set(child.startIndex, kind);
+  }
+  return append;
+}
+
 type RubyWalkScope = 'file' | 'class' | 'method' | 'skipped';
 
 // Use the body walker's exact statement and name filters. In particular,
@@ -85,11 +147,51 @@ function rubyLocalBinding(node: SyntaxNode, parent: SyntaxNode | undefined): boo
   }
 }
 
+// In recovery, only actual parameter names prove a binding. In particular,
+// do not visit keyword defaults or descend into blocks within those defaults.
+function rubyRootAppendHasParameter(method: SyntaxNode, name: string, deadline: number): boolean {
+  const parameters = method.childForFieldName('parameters');
+  if (!parameters) return false;
+  const cursor = parameters.walk();
+  let visited = 0;
+  try {
+    for (;;) {
+      if ((visited++ & 255) === 0 && Date.now() >= deadline) return false;
+      const node = cursor.currentNode;
+      if (node.type === 'method_parameters' || node.type === 'destructured_parameter') {
+        if (cursor.gotoFirstChild()) continue;
+      } else {
+        const binding = node.type === 'identifier' ? node : rubyLocalBindingParameterName(node);
+        if (binding?.type === 'identifier' && binding.text === name) return true;
+      }
+      while (!cursor.gotoNextSibling()) {
+        if (!cursor.gotoParent()) return false;
+      }
+    }
+  } finally {
+    cursor.delete();
+  }
+}
+
+function rubyLocalBindingParameterName(node: SyntaxNode): SyntaxNode | null {
+  switch (node.type) {
+    case 'optional_parameter':
+    case 'keyword_parameter':
+    case 'splat_parameter':
+    case 'hash_splat_parameter':
+    case 'block_parameter':
+      return node.childForFieldName('name');
+    default:
+      return null;
+  }
+}
+
 // A quoted heredoc after a bare name is ambiguous until Ruby knows the
 // name is a local. Walk in source order and only use direct local bindings
 // from the same body. Keep this in sync with codegraph-kernel/src/ruby.rs.
 export function findRubyQuotedAppend(
   root: SyntaxNode, source: string, deadline: number, visibleSites: Map<number, string>, retry: boolean,
+  rootErrorAppend?: RubyQuotedAppend,
 ): RubyQuotedAppend | null | false {
   const localsByBody = new Map<number, Set<string>>([[root.id, new Set()]]);
   // Only explicit parameters prove an append receiver in a block body.
@@ -106,6 +208,7 @@ export function findRubyQuotedAppend(
   const bindings: { node: SyntaxNode; until: Map<string, number> }[] = [];
   let headerEnd = 0;
   let candidate: RubyQuotedAppend | undefined;
+  let verifiedRootAppend = rootErrorAppend === undefined;
   try {
     for (;;) {
       if ((visited++ & 255) === 0 && Date.now() >= deadline) return false;
@@ -166,6 +269,7 @@ export function findRubyQuotedAppend(
         visible = scope === 'method' && !!rubyBareCallName(node, parent?.type);
       }
       if (candidate && visible) visibleSites.set(node.startIndex, kind);
+      if (rootErrorAppend && visible && visibleSites.get(node.startIndex) === kind) visibleSites.delete(node.startIndex);
       if (retry && !visible && visibleSites.get(node.startIndex) === kind && node.isNamed) {
         // A shadowed identifier in the repaired tree is a variable read.
         if (kind !== 'identifier' || (bindings.at(-1)?.until.get(node.text) ?? 0) <= node.startIndex) return false;
@@ -233,6 +337,20 @@ export function findRubyQuotedAppend(
           }
           break;
         }
+        case 'binary': {
+          if (!rootErrorAppend || node.startIndex !== rootErrorAppend.start || node.endIndex !== rootErrorAppend.end) break;
+          const body = ancestors.at(-1);
+          const method = ancestors.at(-2);
+          const owner = ancestors.at(-4);
+          const name = node.childForFieldName('left')?.text;
+          if (!body || !name || scope !== 'method' ||
+            (owner?.type !== 'class' && owner?.type !== 'module') ||
+            (method?.type !== 'method' && method?.type !== 'singleton_method') ||
+            method.childForFieldName('body')?.id !== body.id ||
+            (!localsByBody.get(body.id)?.has(name) && !rubyRootAppendHasParameter(method, name, deadline))) return false;
+          verifiedRootAppend = true;
+          break;
+        }
         case 'assignment': {
           const parent = ancestors.at(-1);
           const locals = parent && localsByBody.get(parent.id);
@@ -262,8 +380,6 @@ export function findRubyQuotedAppend(
           const parent = ancestors.at(-3);
           const locals = parent && localsByBody.get(parent.id);
           const start = name.startIndex;
-          const end = node.endIndex;
-          const quote = source[operator + 2];
           const word = name.text;
           const lineStart = start - name.startPosition.column;
           const blockParameters = parent && blockParametersByBody.get(parent.id);
@@ -283,11 +399,9 @@ export function findRubyQuotedAppend(
             if (firstWords.get(word) === start) break;
             return false;
           }
-          if (args.namedChildCount !== 1 || call.endIndex !== end ||
-            end - operator <= 4 || (quote !== '"' && quote !== "'") || source[end - 1] !== quote ||
-            name.startPosition.row !== node.endPosition.row ||
-            !rubyQuotedAppendPattern().test(source.slice(lineStart, operator + 3))) return false;
-          candidate = { start, operator, end };
+          const span = quotedAppendSpan(source, call, name, args, node);
+          if (!span) return false;
+          candidate = span;
           if (retry) return candidate;
           break;
         }
@@ -309,7 +423,10 @@ export function findRubyQuotedAppend(
       }
       while (!cursor.gotoNextSibling()) {
         // The scanner can lose a terminator without producing an error node.
-        if (!cursor.gotoParent()) return candidate ?? (openHeredocs === 0 ? null : false);
+        if (!cursor.gotoParent()) {
+          return candidate ?? (verifiedRootAppend && openHeredocs === 0 &&
+            (!rootErrorAppend || visibleSites.size === 0) ? null : false);
+        }
         if (ancestors.pop() === bindings.at(-1)?.node) bindings.pop();
         scopes.pop();
       }
@@ -351,6 +468,133 @@ function isRubyClassMethod(node: SyntaxNode): boolean {
   let parent = node.parent;
   if (parent?.type === 'body_statement') parent = parent.parent;
   return parent?.type === 'singleton_class';
+}
+
+/** Track explicit block bindings on the body walk in source order. Counts
+ * retain outer bindings when a same-named nested parameter goes out of scope. */
+export class RubyBlockParameters {
+  private active = new Map<string, number>();
+  private readonly bindings: string[] = [];
+  private readonly scopeBodies = new WeakMap<SyntaxNode, SyntaxNode | null>();
+  private parameterList?: number;
+
+  has(name: string): boolean {
+    return this.active.has(name);
+  }
+
+  enter(node: SyntaxNode, nodeType: string, parent?: SyntaxNode): (() => void) | undefined {
+    if (nodeType === 'block' || nodeType === 'do_block') {
+      const parameters = node.childForFieldName('parameters');
+      if (parameters) {
+        const outer = this.parameterList;
+        const start = this.bindings.length;
+        this.parameterList = parameters.id;
+        return () => {
+          while (this.bindings.length > start) {
+            const name = this.bindings.pop()!;
+            const count = this.active.get(name)!;
+            if (count === 1) this.active.delete(name);
+            else this.active.set(name, count - 1);
+          }
+          this.parameterList = outer;
+        };
+      }
+    }
+
+    if (this.parameterList !== undefined && parent?.id === this.parameterList) {
+      if (nodeType === 'destructured_parameter') {
+        const outer = this.parameterList;
+        this.parameterList = node.id;
+        return () => { this.parameterList = outer; };
+      }
+
+      // Register the name before visiting its default, so the default and
+      // the rest of the block can read the parameter.
+      const name = nodeType === 'identifier' ? node : node.childForFieldName('name');
+      if (name?.type === 'identifier') {
+        const text = name.text;
+        this.bindings.push(text);
+        this.active.set(text, (this.active.get(text) ?? 0) + 1);
+      }
+    } else if (this.active.size > 0 && parent) {
+      // Method defaults and bodies have their own locals even when this walk
+      // keeps their calls on the enclosing graph node. Receivers still see
+      // enclosing block bindings.
+      const parentType = parent.type;
+      const method = parentType === 'method' || parentType === 'singleton_method';
+      if ((method && nodeType === 'method_parameters') ||
+        ((method || parentType === 'class' || parentType === 'singleton_class' || parentType === 'module') &&
+          this.scopeBody(parent)?.id === node.id)) {
+        const outer = this.active;
+        this.active = new Map();
+        return () => { this.active = outer; };
+      }
+    }
+    return undefined;
+  }
+
+  private scopeBody(owner: SyntaxNode): SyntaxNode | null {
+    let body = this.scopeBodies.get(owner);
+    if (body === undefined) {
+      body = owner.childForFieldName('body');
+      this.scopeBodies.set(owner, body);
+    }
+    return body;
+  }
+}
+
+/** Classify bare identifiers in delayed heredoc bodies using opener order. */
+export function rubyHeredocBindings(root: SyntaxNode): Map<number, boolean> | undefined {
+  const bodiesByOpener = new Map<number, SyntaxNode>();
+  const pairedBodies = new Set<number>();
+  // The scanner reads siblings in opening order. Nested heredocs get a separate
+  // queue because their bodies are read before the outer body's siblings.
+  const queues = [{ end: Infinity, openers: [] as number[], next: 0 }];
+  for (const node of root.descendantsOfType(['heredoc_beginning', 'heredoc_body'])) {
+    if (!node) continue;
+    while (node.startIndex >= queues[queues.length - 1]!.end) queues.pop();
+    const queue = queues[queues.length - 1]!;
+    if (node.type === 'heredoc_beginning') {
+      queue.openers.push(node.id);
+    } else {
+      const opener = queue.openers[queue.next];
+      if (opener !== undefined) {
+        queue.next++;
+        bodiesByOpener.set(opener, node);
+        pairedBodies.add(node.id);
+      }
+      queues.push({ end: node.endIndex, openers: [], next: 0 });
+    }
+  }
+  if (pairedBodies.size === 0) return undefined;
+
+  // Walk bindings separately so jumping to a heredoc body never changes graph
+  // ownership, traversal order, or which parts of the Ruby tree emit calls.
+  type Visit = { node: SyntaxNode; parent?: SyntaxNode; inHeredoc: boolean };
+  const pending: (Visit | (() => void))[] = [{ node: root, inHeredoc: false }];
+  const parameters = new RubyBlockParameters();
+  const bindings = new Map<number, boolean>();
+  while (pending.length > 0) {
+    const step = pending.pop()!;
+    if (typeof step === 'function') {
+      step();
+      continue;
+    }
+    const { node, parent, inHeredoc } = step;
+    const kind = node.type;
+    if (parent && kind === 'heredoc_body' && pairedBodies.has(node.id)) continue;
+    const leave = parameters.enter(node, kind, parent);
+    if (leave) pending.push(leave);
+    if (inHeredoc && kind === 'identifier') bindings.set(node.id, parameters.has(node.text));
+    const body = kind === 'heredoc_beginning' ? bodiesByOpener.get(node.id) : undefined;
+    if (body) pending.push({ node: body, inHeredoc: true });
+    const children = node.namedChildren;
+    for (let i = children.length - 1; i >= 0; i--) {
+      const child = children[i];
+      if (child) pending.push({ node: child, parent: node, inHeredoc });
+    }
+  }
+  return bindings;
 }
 
 export const rubyExtractor: LanguageExtractor = {

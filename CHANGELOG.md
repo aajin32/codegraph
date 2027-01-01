@@ -66,6 +66,28 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Objective-C++ no longer counts simple function declarations that return references as calls.
+- CodeGraph now keeps later methods visible when a Ruby class or module method appends a quoted string to a local variable or parameter.
+- CodeGraph now finds Ruby singleton methods defined inside other methods and attributes calls in their bodies to the nested methods.
+- Calls and constant reads in delayed Ruby default arguments stay with the method that declares the default when the heredoc appears in a later method.
+- Ruby reference searches no longer list a nested method for a constant used only in the outer method’s receiver heredoc.
+- When Cursor or OpenCode is already configured, `codegraph install` now says so even if it can’t remove old instructions.
+- After an upgrade, sync clears stale theme links for deleted Shopify templates that Git still lists.
+- A comment before a ColdFusion query’s SQL string no longer makes the query itself appear as a function call.
+- ColdFusion now recognizes SQL literals when comments or extra whitespace separate `queryExecute` from the opening parenthesis.
+- Older C functions defined as `name(void)` without a return type now appear under their own names instead of `(void)`.
+- Large C and C++ files with implicit return types now index faster.
+- Indexing stays responsive when Python, Go, Java, Kotlin, C, or C++ files contain long runs of unfinished imports or block comments.
+- C and C++ files with many unclosed macro calls no longer stall indexing.
+- C files with deeply nested macro calls index faster.
+- C files with many unmatched brackets inside macro arguments no longer stall indexing.
+- When you explore one symbol, CodeGraph shows configuration keys and their locations without quoting values from YAML or properties files.
+- When several definitions share a name, `codegraph_explore` now reports usage for each one separately and counts only the source excerpts it shows.
+- When you look up one symbol, `codegraph_explore` skips an extra read of files that have grown past the indexing limit since the last sync.
+- When checking changes with Git, `codegraph status` reports edits to and deletions of indexed Shopify templates even if the theme marker is unreadable.
+- In Git projects, status no longer reports indexed files as removed just because their folder is temporarily unreadable.
+- Strict status now reports a removed file when a directory replaces a Git-ignored file explicitly included in the index.
+- Full status scans no longer report indexed files as removed when Git lacks permission to list their folder.
 - Full status scans no longer report unchanged Shopify templates and section groups as removed when CodeGraph cannot read the theme marker.
 - ColdFusion now keeps calls inside nested SQL queries when arguments contain comments or quotes that match the SQL string.
 - Uninstall now finishes writing its report and error message to a pipe before exiting.
@@ -93,7 +115,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - ColdFusion tag names with adjacent expressions now show changed calls in the closing tag without repeating matching calls.
 - CodeGraph now finds methods after standalone Ruby heredocs whose long quoted Unicode markers close within the scanner’s lookahead limit.
 - Ruby heredocs with empty quoted markers in assignments and parenthesized calls no longer add spurious methods to search results.
+- Ruby caller searches now distinguish reads of block parameters from calls to methods with the same name.
 - ColdFusion caller searches now find functions used inside a query nested in another query’s SQL string.
+- Large ColdFusion queries with nested interpolations index faster and retain their calls.
 - ColdFusion callers now include calls inside SQL string interpolations and dynamic tag names.
 - CodeGraph now finds calls in Ruby heredocs when a literal `#` separates two interpolations.
 - Ruby indexing now recovers methods and calls after simple quoted-string appends to local variables written with `<<`.
@@ -104,6 +128,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing Swift files now keeps declarations that follow interpolated or multiline raw strings with long `#` delimiters.
 - On macOS and Linux, Pascal modules with a missing declaration name keep literal backslashes from the filename in their indexed name.
 - The native engine preserves literal backslashes in Unix filenames when displaying file nodes.
+- In CFML, calls on the same line as the opening `<cfquery>` tag now point to the correct column in the file.
+- CFML declarations that start on the same line as an opening `<cfscript>` tag now show the correct start and end columns.
+- CFML calls on the same line as an opening `<cfscript>` tag now point to the correct column in the file.
+- Swift scripts no longer trigger a false syntax warning when spaces, tabs or block comments precede a semicolon.
 - The TypeScript fallback reader no longer loses calls and later declarations in deeply nested arrow functions assigned to variables.
 - The TypeScript fallback reader now retains calls and later declarations when parameter defaults contain deeply nested functions.
 - The fallback reader indexes deeply nested TypeScript and TSX declarations faster by reusing export checks.
@@ -132,7 +160,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Sync restores inferred call links when temporarily unreadable source files become readable again.
 - Sync preserves existing symbols when it cannot inspect files or directories because of permissions and reports which paths need attention.
 - In projects without Git, `codegraph status` keeps temporarily inaccessible source files out of its list of removals.
+- `codegraph status` now reports deleted source files during a full scan even before you stage their deletion in Git.
 - Sync keeps untracked files and their call links in the index when directory permissions prevent Git from listing them.
+- Sync no longer reports a read failure for a deleted file that Git still lists because the deletion has not been staged.
 - Sync keeps JavaScript and TypeScript calls linked to their definitions while the calling file is temporarily unreadable and refreshes those links when access returns.
 - Sync updates unchanged Shopify JSON templates and section groups when a theme marker is added or removed.
 - Sync updates Shopify JSON section links when a template or section group moves under a different theme.
