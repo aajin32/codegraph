@@ -834,6 +834,65 @@ fn ends_first_argument(tail: &str) -> bool {
     skip_cfscript_trivia(tail).starts_with([',', ')'])
 }
 
+// Unary NOT needs an operand. An anonymous function also needs a body,
+// which neither of the simple call patterns below can supply.
+fn incomplete_query_value(name: &str, has_operand: bool) -> bool {
+    name.eq_ignore_ascii_case("function") || (!has_operand && name.eq_ignore_ascii_case("not"))
+}
+
+// Check the head once at the opening hash. Neither match can cross
+// another hash or quote. A nearby '(' or ',' alone can follow a broken
+// ternary. Allow a direct call, optionally concatenated with a name,
+// and at most one simple argument before the string.
+fn query_argument_start(source: &str, start: usize) -> usize {
+    static CALL: OnceLock<Regex> = OnceLock::new();
+    static SIBLING: OnceLock<Regex> = OnceLock::new();
+    let call = CALL.get_or_init(|| {
+        Regex::new(r"^(?i-u:[ \t\r\n]*(?:([a-z_$][\w$]*)[ \t\r\n]*&[ \t\r\n]*)?([a-z_$][\w$]*)[ \t\r\n]*\()").unwrap()
+    });
+    let incomplete_name = |part: &regex::Captures<'_>| {
+        part.get(1).is_some_and(|name| incomplete_query_value(name.as_str(), false))
+    };
+    let Some(head) = call.captures(&source[start..]) else { return 0 };
+    if incomplete_name(&head) || incomplete_query_value(&head[2], true) { return 0 }
+    // CFScript rejects var and required only as the first token of the wrapped expression.
+    let name = head.get(1).map_or(&head[2], |m| m.as_str());
+    if name.eq_ignore_ascii_case("var") || name.eq_ignore_ascii_case("required") { return 0 }
+    let first = start + head[0].len();
+    let sibling = SIBLING.get_or_init(|| {
+        Regex::new(r"^(?i-u:[ \t\r\n]*(?:[0-9]+|([a-z_$][\w$]*)(?:[ \t\r\n]*\([ \t\r\n]*\))?)[ \t\r\n]*,)").unwrap()
+    });
+    let Some(prior) = sibling.captures(&source[first..]) else { return first };
+    if incomplete_name(&prior) { return 0 }
+    first + prior[0].len()
+}
+
+// A sibling SQL literal can start with a comma too. Require a final call
+// with only simple values before bypassing the parser's boundary checks.
+fn ends_with_query_argument(tail: &str) -> bool {
+    static CALL: OnceLock<Regex> = OnceLock::new();
+    static VALUE: OnceLock<Regex> = OnceLock::new();
+    let Some(rest) = skip_cfscript_trivia(tail).strip_prefix(',') else { return false };
+    let call = CALL.get_or_init(|| {
+        Regex::new(r"^((?i-u:[a-z_$][\w$]*))[ \t\r\n]*\(([^()#]*)\)[ \t\r\n]*\)[ \t\r\n]*#$").unwrap()
+    });
+    let Some(captures) = call.captures(skip_cfscript_trivia(rest)) else { return false };
+    let mut args = skip_cfscript_trivia(&captures[2]);
+    if incomplete_query_value(&captures[1], !args.is_empty()) { return false }
+    if args.is_empty() { return true }
+    let value = VALUE.get_or_init(|| {
+        Regex::new(r#"^(?:(?i-u:[a-z_$][\w$]*)|[0-9]+|"[^"]*"|'[^']*')"#).unwrap()
+    });
+    loop {
+        let Some(arg) = value.find(args) else { return false };
+        if incomplete_query_value(arg.as_str(), false) { return false }
+        args = skip_cfscript_trivia(&args[arg.end()..]);
+        if args.is_empty() { return true }
+        let Some(rest) = args.strip_prefix(',') else { return false };
+        args = skip_cfscript_trivia(rest);
+    }
+}
+
 static QUERY_NAME: OnceLock<Regex> = OnceLock::new();
 
 fn cfscript_space(character: char) -> bool {
@@ -853,6 +912,8 @@ struct QuotedGroup {
     closers: Vec<u8>,
     head: Option<OperandHead>,
     operand_start: usize,
+    operand_depth: usize,
+    extended_operand: bool,
 }
 
 #[derive(Default)]
@@ -896,12 +957,17 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
     // A tentative flat-token end inside a balanced interpolation is code or
     // comment syntax. Discard that evidence when the interpolation fails.
     let mut interpolation_quotes = Vec::new();
+    let mut argument_start = 0;
+    let mut argument_quote = None;
     let mut before_interpolation = 0;
     let mut can_hide_interpolations = false;
     let mut opaque_interpolations = Vec::new();
     let mut contains_quoted_interpolation = false;
     let mut batch_split = false;
     let mut split_operand = false;
+    let mut after_split = false;
+    let mut stranded_operand = false;
+    let mut plain_argument = false;
     let mut recovery_quote = query_text_quote;
     let mut trailer = None;
     let mut trailer_string = None;
@@ -969,23 +1035,43 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
             && !text[at..].starts_with(&b"<!---".map(T::from))
             && !(ch == slash && text.get(cursor).is_some_and(|&c| c == slash || c == star))
         {
-            if let Some(group) = quoted_groups.last_mut().filter(|g| matches!(g.head, Some(OperandHead::Name | OperandHead::Named))) {
+            if let Some(group) = quoted_groups.last_mut().filter(|g| {
+                matches!(g.head, Some(OperandHead::Name | OperandHead::Named)) && g.closers.len() == g.operand_depth
+            }) {
                 let name_unit = |unit: T| {
                     u8::try_from(Into::<u32>::into(unit)).map_or(true, |c| {
                         !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, b'$' | b'_' | b'.')
                     })
                 };
-                if group.head == Some(OperandHead::Name) && name_unit(ch) {
+                if (group.head == Some(OperandHead::Name) || ch == T::from(b'.')) && name_unit(ch) {
+                    group.extended_operand |= group.head == Some(OperandHead::Named);
                     group.head = Some(OperandHead::Named);
                     while text.get(cursor).is_some_and(|&c| name_unit(c)) {
                         cursor += 1;
                     }
                     continue;
                 }
+                // Scan the index with the usual delimiter stack. Resume checking
+                // this operand at the matching ']', including any .field or operator.
+                if group.head == Some(OperandHead::Named) && ch == T::from(b'[') {
+                    group.extended_operand = true;
+                    group.closers.push(b']');
+                    continue;
+                }
+                if group.head == Some(OperandHead::Named) && b"&+-*/%^\\".map(T::from).contains(&ch) {
+                    group.head = Some(OperandHead::Name);
+                    group.extended_operand = true;
+                    continue;
+                }
                 if group.head == Some(OperandHead::Named) && ch == T::from(b'(') {
-                    group.head = Some(OperandHead::Call);
+                    // Keep the existing handling of a call on a single name token.
+                    // A longer expression may be SQL, as in #oops(# dbo.[calc](col) FROM t.
+                    // Resume checking at operand_depth when the call closes.
+                    if !group.extended_operand {
+                        group.head = Some(OperandHead::Call);
+                    }
                 } else if group.head == Some(OperandHead::Named) && ch == hash {
-                    // A variable is complete. Still check the next operand's head.
+                    // The operand is complete. Still check the next operand's head.
                     group.closers.pop();
                     group.head = None;
                     continue;
@@ -1080,11 +1166,14 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
             comment_hash = at;
         }
         if query_quote.is_some() && (ch == hash || ch == single || ch == double) {
-            // An unmatched #bad(# can leave SQL in a speculative operand.
-            // Shield only argument quotes inside that operand's own group.
+            // A speculative #bad(# operand must open its own group first. After
+            // #inner()# in #host(#outer(#inner()#, "x")#)#, the continuation still belongs
+            // to the enclosing operand when it isn't a standalone fragment.
+            let in_operand = groups.last().is_some_and(|&(_, start)| {
+                if open.operand { start == open } else { !standalone }
+            });
             let argument = mask_mode != Some(QueryMask::Comments) && query_quote == Some(ch)
-                && ((open.operand && groups.last().is_some_and(|&(_, start)| start == open))
-                    || quoted_groups.last().is_some_and(|group| !group.closers.is_empty()))
+                && (in_operand || quoted_groups.last().is_some_and(|group| !group.closers.is_empty()))
                 && !(context == Some(ch) && text.get(cursor) == Some(&ch));
             let comment = comment_depth > 0 || context == Some(slash) || context == Some(star);
             if query_has_callee_trivia && context.is_some() && query_quote == Some(ch) {
@@ -1129,6 +1218,21 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
             if ch == star && text.get(cursor) == Some(&slash) {
                 contexts.pop();
                 cursor += 1;
+                // In #bad(#fn() /* # */ , the comma cannot belong to the operand.
+                // Keep the consumed comment hash out of SQL and resume at the next
+                // interpolation. A leading comment uses the existing literal recovery.
+                if query_text_quote.is_some() && plain_argument && contexts.len() == 3 && comment_hash >= comment_start &&
+                    quoted_groups.last().is_some_and(|group| {
+                        group.head == Some(OperandHead::Call) && group.closers.len() == group.operand_depth
+                            && group.closers.last() == Some(&b'#')
+                    })
+                {
+                    let next = text[cursor..].iter().copied().find(|ch| !b" \t\r\n".map(T::from).contains(ch));
+                    if next == Some(T::from(b',')) {
+                        quoted_groups.pop();
+                        contexts.pop();
+                    }
+                }
             }
         } else if context == Some(single) || context == Some(double) {
             if Some(ch) == context {
@@ -1155,8 +1259,9 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
             }
         } else if script && !qualified && (ch == T::from(b'q') || ch == T::from(b'Q')) {
             let (source, _) = script_source.unwrap();
-            let prev = at.checked_sub(1).map(|i| source.as_bytes()[i]);
-            if !prev.is_some_and(|c| c >= 0x7f || c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'$')) {
+            if source[..at].chars().next_back().is_none_or(|c| {
+                cfscript_space(c) || (c < '\u{7f}' && !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '$'))
+            }) {
                 let re = QUERY_NAME.get_or_init(|| Regex::new(r"^(?i-u:queryexecute\b)").unwrap());
                 if let Some(found) = re.find(&source[at..]) {
                     query_offset = at;
@@ -1250,12 +1355,21 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                             // A CFScript expression can continue after the earlier literal.
                             // Require the original tree to own both sides of such a split.
                             let requires_original_boundary = !ends_first_argument(&source[early_close + 1..=at]);
-                            disputes.push(QueryDispute {
-                                literal: query_body - 1..cursor,
-                                early_close,
-                                requires_original_boundary,
-                                unproved: !requires_original_boundary && !interpolation_quotes.contains(&early_close),
-                            });
+                            // A quoted argument followed by another argument of the same
+                            // balanced call can look like two queries to the flat lexer.
+                            let index = interpolation_quotes.iter().position(|&q| q == early_close);
+                            let continued = index.filter(|_| !requires_original_boundary && argument_quote == Some(early_close))
+                                .and_then(|n| interpolation_quotes.get(n + 1))
+                                .is_some_and(|&end| !source[early_close + 1..end].contains('#')
+                                    && ends_with_query_argument(&source[end + 1..at]));
+                            if !continued {
+                                disputes.push(QueryDispute {
+                                    literal: query_body - 1..cursor,
+                                    early_close,
+                                    requires_original_boundary,
+                                    unproved: !requires_original_boundary && index.is_none(),
+                                });
+                            }
                         }
                     }
                 }
@@ -1265,12 +1379,22 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                 batch_split = false;
                 query_quote = None;
                 interpolation_quotes.clear();
+                argument_quote = None;
                 query_has_leading_comment = false;
             }
-        } else if context.is_none() && split_operand && (ch == single || ch == double) && recovery_quote == Some(ch) {
+        } else if context.is_none() && (split_operand || stranded_operand) && (ch == single || ch == double) && recovery_quote == Some(ch) {
             if text.get(cursor) == Some(&ch) {
                 cursor += 1;
             } else {
+                // A stranded operand may precede a separate statement. Only enter
+                // the trailer when the quote closes an enclosing interpolation.
+                if stranded_operand && !split_operand {
+                    stranded_operand = false;
+                    let next = text[cursor..].iter().copied().find(|ch| !b") \t\r\n".map(T::from).contains(ch));
+                    if next != Some(hash) {
+                        continue;
+                    }
+                }
                 // A broken interpolation can make the flat query token overrun its
                 // closing quote. Read the enclosing CFScript until its closing hash.
                 recovery_quote = None;
@@ -1297,6 +1421,8 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                                 }
                                 group.head = Some(OperandHead::Name);
                                 group.operand_start = cursor;
+                                group.operand_depth = group.closers.len() + 1;
+                                group.extended_operand = false;
                             }
                             group.closers.push(b'#');
                         }
@@ -1345,6 +1471,7 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                 // On a failed join, retry with the first unmatched
                 // expression ending here and the following SQL opaque.
                 if !balanced && ((split_first && open.start == 1) || split_at.is_some_and(|set| set.unjoined.contains(&open.start))) {
+                    after_split = query_text_quote.is_some() && split_at.is_some();
                     groups.clear();
                     continue;
                 }
@@ -1381,9 +1508,26 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                     contexts.push(hash);
                 }
             } else if text.get(cursor) == Some(&hash) {
+                after_split = false;
                 cursor += 1;
             } else {
+                // On replay of an unmatched #bad(#fn()#, SQL(), #live()#, the
+                // operand's closing hash must not start an expression with a comma.
+                if after_split {
+                    after_split = false;
+                    if text[at - 1] == T::from(b')') && text.get(cursor) == Some(&T::from(b',')) {
+                        let next = text[cursor + 1..].iter().copied().find(|ch| !b" \t\r\n".map(T::from).contains(ch));
+                        if next.is_some_and(|ch| u8::try_from(Into::<u32>::into(ch))
+                            .is_ok_and(|c| c.is_ascii_alphabetic() || c == b'_')) {
+                            stranded_operand = true;
+                            continue;
+                        }
+                    }
+                }
                 root = at;
+                if query_has_callee_trivia && query_quote.is_some() && argument_quote.is_none() {
+                    argument_start = query_argument_start(script_source.unwrap().0, cursor);
+                }
                 before_interpolation = interpolation_quotes.len();
                 invalid_quote = false;
                 contains_quoted_interpolation = false;
@@ -1401,9 +1545,21 @@ fn scan_interpolation_ranges<T: Copy + Eq + From<u8> + Into<u32>>(
                     trailer_string = Some((cursor, comments.len()));
                 }
             }
+            if query_text_quote.is_some() && contexts.len() == 1 {
+                let before = text[..at].iter().rev().copied().find(|ch| !b" \t\r\n".map(T::from).contains(ch));
+                plain_argument = before == Some(T::from(b'('));
+            }
+            if argument_quote.is_none() && query_has_callee_trivia && query_quote == Some(ch) && contexts.len() == 1
+                && groups.last().is_some_and(|&(close, _)| close == T::from(b')')) && argument_start > root
+                && skip_cfscript_trivia(&script_source.unwrap().0[argument_start..at]).is_empty()
+            {
+                argument_quote = Some(at);
+            }
+            argument_start = 0;
             incomplete = false;
             contexts.push(ch);
         } else if (script || context == Some(hash)) && ch == slash && text.get(cursor).is_some_and(|&c| c == slash || c == star) {
+            comment_start = at;
             contexts.push(text[cursor]);
             cursor += 1;
         } else if (query_comments.is_some() || query_quote.is_some()) && contexts.len() > 1 && context == Some(hash) {

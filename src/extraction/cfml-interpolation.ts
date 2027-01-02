@@ -236,11 +236,61 @@ function endsFirstArgument(text: string, start: number): boolean {
   return next === ',' || next === ')';
 }
 
+// Unary NOT needs an operand. An anonymous function also needs a body,
+// which neither of the simple call patterns below can supply.
+function incompleteQueryValue(name = '', hasOperand = false): boolean {
+  return /^function$/i.test(name) || (!hasOperand && /^not$/i.test(name));
+}
+
+// Check the head once at the opening hash. Neither match can cross
+// another hash or quote. A nearby '(' or ',' alone can follow a broken
+// ternary. Allow a direct call, optionally concatenated with a name,
+// and at most one simple argument before the string.
+function queryArgumentStart(text: string, start: number): number {
+  const call = /[ \t\r\n]*(?:([a-z_$][\w$]*)[ \t\r\n]*&[ \t\r\n]*)?([a-z_$][\w$]*)[ \t\r\n]*\(/iy;
+  call.lastIndex = start;
+  const head = call.exec(text);
+  if (!head || incompleteQueryValue(head[1]) || incompleteQueryValue(head[2], true)) return 0;
+  // CFScript rejects var and required only as the first token of the wrapped expression.
+  if (/^(?:var|required)$/i.test(head[1] ?? head[2]!)) return 0;
+  const sibling = /[ \t\r\n]*(?:[0-9]+|([a-z_$][\w$]*)(?:[ \t\r\n]*\([ \t\r\n]*\))?)[ \t\r\n]*,/iy;
+  sibling.lastIndex = call.lastIndex;
+  const prior = sibling.exec(text);
+  if (!prior) return call.lastIndex;
+  return incompleteQueryValue(prior[1]) ? 0 : sibling.lastIndex;
+}
+
+// A sibling SQL literal can start with a comma too. Require a final call
+// with only simple values before bypassing the parser's boundary checks.
+function endsWithQueryArgument(tail: string): boolean {
+  const comma = skipCfscriptTrivia(tail, 0);
+  if (tail[comma] !== ',') return false;
+  const call = tail.slice(skipCfscriptTrivia(tail, comma + 1));
+  const match = /^([a-z_$][\w$]*)[ \t\r\n]*\(([^()#]*)\)[ \t\r\n]*\)[ \t\r\n]*#$/i.exec(call);
+  if (!match) return false;
+  const args = match[2]!;
+  let at = skipCfscriptTrivia(args, 0);
+  if (incompleteQueryValue(match[1], at < args.length)) return false;
+  if (at === args.length) return true;
+  const value = /[a-z_$][\w$]*|[0-9]+|"[^"]*"|'[^']*'/iy;
+  for (;;) {
+    value.lastIndex = at;
+    const arg = value.exec(args);
+    if (!arg || incompleteQueryValue(arg[0])) return false;
+    at = skipCfscriptTrivia(args, value.lastIndex);
+    if (at === args.length) return true;
+    if (args[at] !== ',') return false;
+    at = skipCfscriptTrivia(args, at + 1);
+  }
+}
+
 interface QuotedGroup {
   // A nested #operand# must close separately from its host's arguments.
   closers: string[];
   head?: 'name' | 'named' | 'call';
   operandStart: number;
+  operandDepth: number;
+  extendedOperand?: boolean;
 }
 
 function* scanInterpolationRanges(
@@ -254,6 +304,8 @@ function* scanInterpolationRanges(
   opaqueQueries?: CfmlOpaqueQuery[],
   disputes?: CfmlQueryDispute[],
 ): Generator<Span, boolean> {
+  // The CFScript lexer also treats U+200B and U+2060 as whitespace.
+  const cfscriptSpace = /[\s\u200b\u2060]/;
   const queryName = /\bqueryExecute\b/iy;
   const callee = /[$\w.\u0080-\uffff]+/y;
   const constructorKeyword = /(?:^|[^$\w\u0080-\uffff]|[\s\u200b\u2060])new$/i;
@@ -269,12 +321,17 @@ function* scanInterpolationRanges(
   // A tentative flat-token end inside a balanced interpolation is code or
   // comment syntax. Discard that evidence when the interpolation fails.
   const interpolationQuotes: number[] = [];
+  let argumentStart = 0;
+  let argumentQuote = -1;
   let beforeInterpolation = 0;
   let canHideInterpolations = false;
   let opaqueInterpolations: Range[] | undefined;
   let containsQuotedInterpolation = false;
   let batchSplit = false;
   let splitOperand = false;
+  let afterSplit = false;
+  let strandedOperand = false;
+  let plainArgument = false;
   let recoveryQuote = queryTextQuote;
   let trailer: 'literal' | 'arguments' | 'closed-call' | undefined;
   let trailerString: { start: number; row: number; column: number; comments: number } | undefined;
@@ -340,17 +397,35 @@ function* scanInterpolationRanges(
     // and before '('. Looking past each comment from every hash can
     // rescan an unterminated comment many times.
     if (context === '#' && !commentDepth && quotedGroup?.head && quotedGroup.head !== 'call' &&
+        quotedGroup.closers.length === quotedGroup.operandDepth &&
         !/[ \t\r\n]/.test(text.charAt(i)) && !text.startsWith('<!---', i) &&
         !text.startsWith('//', i) && !text.startsWith('/*', i)) {
       callee.lastIndex = i;
-      if (quotedGroup.head === 'name' && callee.test(text)) {
+      if ((quotedGroup.head === 'name' || character === '.') && callee.test(text)) {
+        if (quotedGroup.head === 'named') quotedGroup.extendedOperand = true;
         quotedGroup.head = 'named';
         i = callee.lastIndex - 1;
         continue;
       }
-      if (quotedGroup.head === 'named' && character === '(') quotedGroup.head = 'call';
-      else if (quotedGroup.head === 'named' && character === '#') {
-        // A variable is a complete operand. Still check the next operand's head.
+      // Scan the index with the usual delimiter stack. Resume checking
+      // this operand at the matching ']', including any .field or operator.
+      if (quotedGroup.head === 'named' && character === '[') {
+        quotedGroup.extendedOperand = true;
+        quotedGroup.closers.push(']');
+        continue;
+      }
+      if (quotedGroup.head === 'named' && '&+-*/%^\\'.includes(text.charAt(i))) {
+        quotedGroup.head = 'name';
+        quotedGroup.extendedOperand = true;
+        continue;
+      }
+      if (quotedGroup.head === 'named' && character === '(') {
+        // Keep the existing handling of a call on a single name token.
+        // A longer expression may be SQL, as in #oops(# dbo.[calc](col) FROM t.
+        // Resume checking at operandDepth when the call closes.
+        if (!quotedGroup.extendedOperand) quotedGroup.head = 'call';
+      } else if (quotedGroup.head === 'named' && character === '#') {
+        // The operand is complete. Still check the next operand's head.
         quotedGroup.closers.pop();
         quotedGroup.head = undefined;
         continue;
@@ -389,8 +464,7 @@ function* scanInterpolationRanges(
           queryHead = checkBoundaries ? 'commentedArgument' : undefined;
         }
       } else {
-        // The CFScript lexer also treats U+200B and U+2060 as whitespace.
-        const space = /[\s\u200b\u2060]/.test(text.charAt(i));
+        const space = cfscriptSpace.test(text.charAt(i));
         if (!space) {
           afterQualifier = character === '.' || (character === ':' && text[i - 1] === ':') ||
             ((character === 'w' || character === 'W') && constructorKeyword.test(text.slice(Math.max(0, i - 3), i + 1)));
@@ -416,10 +490,12 @@ function* scanInterpolationRanges(
     }
     if (character === '#' && (commentDepth || context === '//' || context === '/*')) commentHash = i;
     if (queryQuote && (character === '#' || character === "'" || character === '"')) {
-      // An unmatched #bad(# can leave SQL in a speculative operand.
-      // Shield only argument quotes inside that operand's own group.
+      // A speculative #bad(# operand must open its own group first. After
+      // #inner()# in #host(#outer(#inner()#, "x")#)#, the continuation still belongs
+      // to the enclosing operand when it isn't a standalone fragment.
+      const inOperand = groups.length > 0 && (open.operand ? groups[groups.length - 1]?.open === open : !standalone);
       const argument = maskScript !== 'comments' && character === queryQuote &&
-        ((open.operand && groups[groups.length - 1]?.open === open) || quotedGroups[quotedGroups.length - 1]?.closers.length) &&
+        (inOperand || quotedGroups[quotedGroups.length - 1]?.closers.length) &&
         !(context === character && text[i + 1] === character);
       const comment = commentDepth > 0 || context === '//' || context === '/*';
       if (queryHasCalleeTrivia && context && character === queryQuote) {
@@ -443,6 +519,19 @@ function* scanInterpolationRanges(
       if (character === '*' && text[i + 1] === '/') {
         contexts.pop();
         i++;
+        // In #bad(#fn() /* # */ , the comma cannot belong to the operand.
+        // Keep the consumed comment hash out of SQL and resume at the next
+        // interpolation. A leading comment uses the existing literal recovery.
+        if (queryTextQuote && plainArgument && contexts.length === 3 && commentHash >= commentStart &&
+            quotedGroup?.head === 'call' && quotedGroup.closers.length === quotedGroup.operandDepth &&
+            quotedGroup.closers[quotedGroup.operandDepth - 1] === '#') {
+          let next = i + 1;
+          while (next < text.length && /[ \t\r\n]/.test(text.charAt(next))) next++;
+          if (text[next] === ',') {
+            quotedGroups.pop();
+            contexts.pop();
+          }
+        }
       }
     } else if (context === "'" || context === '"') {
       if (character === context) {
@@ -456,12 +545,13 @@ function* scanInterpolationRanges(
         else {
           containsQuotedInterpolation ||= canHideInterpolations;
           contexts.push('#');
-          quotedGroups.push({ closers: [], operandStart: 0 });
+          quotedGroups.push({ closers: [], operandStart: 0, operandDepth: 0 });
         }
       }
-    } else if (script && !qualified && (character === 'q' || character === 'Q') && !/[.$\u007f-\uffff]/.test(text.charAt(i - 1))) {
+    } else if (script && !qualified && (character === 'q' || character === 'Q')) {
+      const prev = text.charAt(i - 1);
       queryName.lastIndex = i;
-      if (queryName.test(text)) {
+      if ((!/[.$\u007f-\uffff]/.test(prev) || cfscriptSpace.test(prev)) && queryName.test(text)) {
         queryInitial = { start: i, end: i + 1, row, column: i - lineStart };
         i = queryName.lastIndex - 1;
         queryHead = 'paren';
@@ -516,10 +606,20 @@ function* scanInterpolationRanges(
               // A CFScript expression can continue after the earlier literal.
               // Require the original tree to own both sides of such a split.
               const requiresOriginalBoundary = !endsFirstArgument(text.slice(earlyClose + 1, i + 1), 0);
-              disputes.push({
-                start: queryBody - 1, earlyClose, end: i + 1, requiresOriginalBoundary,
-                unproved: !requiresOriginalBoundary && !interpolationQuotes.includes(earlyClose),
-              });
+              // In #fmt(/* # */"); queryExecute(", value())# the flat lexer
+              // sees two queries. A balanced call with another argument
+              // after the inner string establishes which quote belongs to fmt.
+              const index = interpolationQuotes.indexOf(earlyClose);
+              const close = interpolationQuotes[index + 1];
+              const continued = !requiresOriginalBoundary && argumentQuote === earlyClose &&
+                index >= 0 && close !== undefined && !text.slice(earlyClose + 1, close).includes('#') &&
+                endsWithQueryArgument(text.slice(close + 1, i));
+              if (!continued) {
+                disputes.push({
+                  start: queryBody - 1, earlyClose, end: i + 1, requiresOriginalBoundary,
+                  unproved: !requiresOriginalBoundary && index < 0,
+                });
+              }
             }
           }
         }
@@ -529,11 +629,20 @@ function* scanInterpolationRanges(
         batchSplit = false;
         queryQuote = undefined;
         interpolationQuotes.length = 0;
+        argumentQuote = -1;
         queryHasLeadingComment = false;
       }
-    } else if (!context && splitOperand && (character === "'" || character === '"') && character === recoveryQuote) {
+    } else if (!context && (splitOperand || strandedOperand) && (character === "'" || character === '"') && character === recoveryQuote) {
       if (text[i + 1] === character) i++;
       else {
+        // A stranded operand may precede a separate statement. Only enter
+        // the trailer when the quote closes an enclosing interpolation.
+        if (strandedOperand && !splitOperand) {
+          strandedOperand = false;
+          let next = i + 1;
+          while (next < text.length && /[) \t\r\n]/.test(text.charAt(next))) next++;
+          if (text[next] !== '#') continue;
+        }
         // A broken interpolation can make the flat query token overrun its
         // closing quote. Read the enclosing CFScript until its closing hash.
         recoveryQuote = undefined;
@@ -556,6 +665,8 @@ function* scanInterpolationRanges(
                 if (!trailer) retry?.quoted.add(root);
                 group.head = 'name';
                 group.operandStart = i + 1;
+                group.operandDepth = group.closers.length + 1;
+                group.extendedOperand = false;
               }
               group.closers.push('#');
             }
@@ -572,7 +683,7 @@ function* scanInterpolationRanges(
             trailer = undefined;
           } else {
             contexts.push('#');
-            quotedGroups.push({ closers: [], operandStart: 0 });
+            quotedGroups.push({ closers: [], operandStart: 0, operandDepth: 0 });
           }
           continue;
         }
@@ -603,6 +714,7 @@ function* scanInterpolationRanges(
         // A failed parse of a joined range can be a broken first
         // expression followed by SQL. Retry it once with that boundary fixed.
         if (!balanced && ((splitFirst && open.start === 1) || splitAt?.unjoined.has(open.start))) {
+          afterSplit = !!queryTextQuote && !!splitAt;
           groups.length = 0;
           continue;
         }
@@ -639,9 +751,26 @@ function* scanInterpolationRanges(
           contexts.push('#');
         }
       } else if (text[i + 1] === '#') {
+        afterSplit = false;
         i++;
       } else {
+        // On replay of an unmatched #bad(#fn()#, SQL(), #live()#, the
+        // operand's closing hash must not start an expression with a comma.
+        if (afterSplit) {
+          afterSplit = false;
+          if (text[i - 1] === ')' && text[i + 1] === ',') {
+            let next = i + 2;
+            while (next < text.length && /[ \t\r\n]/.test(text.charAt(next))) next++;
+            if (/[a-z_]/i.test(text.charAt(next))) {
+              strandedOperand = true;
+              continue;
+            }
+          }
+        }
         root = i;
+        if (queryHasCalleeTrivia && queryQuote && argumentQuote < 0) {
+          argumentStart = queryArgumentStart(text, i + 1);
+        }
         beforeInterpolation = interpolationQuotes.length;
         invalidQuote = false;
         containsQuotedInterpolation = false;
@@ -655,9 +784,21 @@ function* scanInterpolationRanges(
       if (trailer && contexts.length === 1 && queryComments) {
         trailerString = { start: i + 1, row, column: i + 1 - lineStart, comments: queryComments.length };
       }
+      if (queryTextQuote && contexts.length === 1) {
+        let before = i;
+        while (before > 0 && /[ \t\r\n]/.test(text.charAt(before - 1))) before--;
+        plainArgument = text[before - 1] === '(';
+      }
+      if (argumentQuote < 0 && queryHasCalleeTrivia && queryQuote === character && contexts.length === 1 &&
+          groups[groups.length - 1]?.close === ')' && argumentStart > root &&
+          skipCfscriptTrivia(text.slice(argumentStart, i), 0) === i - argumentStart) {
+        argumentQuote = i;
+      }
+      argumentStart = 0;
       incomplete = false;
       contexts.push(character);
     } else if ((script || context === '#') && character === '/' && (text[i + 1] === '/' || text[i + 1] === '*')) {
+      commentStart = i;
       contexts.push(text[i + 1] === '/' ? '//' : '/*');
       i++;
     } else if ((queryComments || queryQuote) && contexts.length > 1 && context === '#') {
